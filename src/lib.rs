@@ -1406,6 +1406,7 @@ pub mod fs {
     pub const OP_STOP: u64 = u64::MAX;              // -1
     pub const OP_PATH_OPEN: u64 = u64::MAX - 9;     // -10
     pub const OP_READ_INTO: u64 = u64::MAX - 19;    // -20  (dataspace: read whole file into a SharedBuffer)
+    pub const OP_WRITE_FROM: u64 = u64::MAX - 18;   // -19  (dataspace: write a whole file from a SharedBuffer)
 }
 
 /// Server side: given the shared control page and the request word, if this is a
@@ -1446,6 +1447,24 @@ pub fn fs_read_all(req_ep: u64, rep_ep: u64, ctl: &mut SharedPage, path: &[u8]) 
     let got = recv(rep_ep) as usize;
     if got != len { return None; }
     Some((buf, len))
+}
+
+/// Client: write `data` to `path` on the fs server in ONE dataspace transfer. We
+/// copy the bytes into a fresh SharedBuffer, hand its capability to the server
+/// with WRITE_FROM, and get back the number of bytes committed. Returns true if
+/// the whole file was written.
+pub fn fs_write_all(req_ep: u64, rep_ep: u64, ctl: &mut SharedPage, path: &[u8], data: &[u8]) -> bool {
+    let len = data.len();
+    if len == 0 { return false; }
+    let buf = match SharedBuffer::create(len) { Some(b) => b, None => return false };
+    buf.as_slice(); // (no-op to silence; buffer is written below via a mutable alias)
+    // SAFETY: `buf` owns a fresh region we just mapped; we are its sole writer here.
+    let dst = unsafe { core::slice::from_raw_parts_mut(buf.base() as *mut u8, len) };
+    dst.copy_from_slice(data);
+    wr_cstr(ctl.as_mut_slice(), fs::P_PATH, path);
+    wr_u64(ctl.as_mut_slice(), fs::P_BUFLEN, len as u64);
+    send_cap(req_ep, fs::OP_WRITE_FROM, buf.cap_slot());
+    (recv(rep_ep) as usize) == len
 }
 
 // ---- vDSO-style clock page (READ-only, mapped at a fixed VA by the kernel) ----
