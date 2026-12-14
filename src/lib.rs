@@ -602,6 +602,103 @@ pub fn map_into(tid: usize, page_slot: usize, va: u64) -> Option<u64> {
     if r == u64::MAX { None } else { Some(r) }
 }
 
+// ============================================================================
+// STARTUP CHANNEL — how a child receives argv/env/inherited-handle ids.
+// The kernel's iretq carries no argument, so launch parameters travel through a
+// shared page the parent MAP_INTOs at STARTUP_VA before the child runs.
+//
+// Page layout (all u64 little-endian, page-aligned base STARTUP_VA):
+//   [0]  magic  = STARTUP_MAGIC
+//   [8]  argc
+//   [16] env_count
+//   [24] handle_count
+//   [32..] argc   x {off,len}   offsets into the string blob
+//   ...    envc   x {off,len}
+//   ...    hndl   x u64          inherited handle tokens (e.g. fs tokens)
+//   [BLOB_OFF..] string blob (argv then env, NUL-free; {off,len} index into it)
+// ============================================================================
+
+/// Fixed VA a child maps its startup page at (must match kernel user::STARTUP_VA).
+pub const STARTUP_VA: u64 = 0x86_0000_0000;
+pub const STARTUP_MAGIC: u64 = 0x5354_4152_5455_5031; // "STARTUP1"
+const BL_OFF: usize = 1024; // string blob begins here within the page
+
+/// Fill a startup page (mapped at `page`, writable) with argv/env. Returns the
+/// total bytes used, or None if it does not fit. Parent calls this on a shared
+/// page it owns, then `map_into(child, page_slot, STARTUP_VA)`.
+pub fn fill_startup(page: *mut u8, argv: &[&[u8]], env: &[&[u8]], handles: &[u64]) -> Option<usize> {
+    unsafe {
+        core::ptr::write_bytes(page, 0, 4096);
+        w64(page, 0, STARTUP_MAGIC);
+        w64(page, 8, argv.len() as u64);
+        w64(page, 16, env.len() as u64);
+        w64(page, 24, handles.len() as u64);
+        let mut hdr = 32usize;
+        let mut blob = BL_OFF;
+        // argv
+        for a in argv {
+            if blob + a.len() > 4096 { return None; }
+            w64(page, hdr, blob as u64); w64(page, hdr + 8, a.len() as u64); hdr += 16;
+            core::ptr::copy_nonoverlapping(a.as_ptr(), page.add(blob), a.len());
+            blob += a.len();
+        }
+        // env
+        for e in env {
+            if blob + e.len() > 4096 { return None; }
+            w64(page, hdr, blob as u64); w64(page, hdr + 8, e.len() as u64); hdr += 16;
+            core::ptr::copy_nonoverlapping(e.as_ptr(), page.add(blob), e.len());
+            blob += e.len();
+        }
+        // handles
+        for h in handles {
+            w64(page, hdr, *h); hdr += 8;
+        }
+        Some(blob)
+    }
+}
+
+#[inline]
+fn w64(p: *mut u8, off: usize, v: u64) {
+    let mut x = v;
+    for i in 0..8usize { unsafe { *p.add(off + i) = (x & 0xff) as u8; } x >>= 8; }
+}
+#[inline]
+fn r64(p: *const u8, off: usize) -> u64 {
+    let mut v = 0u64; let mut i = 7i32;
+    while i >= 0 { v = (v << 8) | unsafe { *p.add(off + i as usize) } as u64; i -= 1; }
+    v
+}
+
+/// True if a startup page is present at STARTUP_VA (the child was launched with
+/// one). A program launched directly (no launcher) sees no magic and falls back.
+pub fn has_startup() -> bool {
+    unsafe { r64(STARTUP_VA as *const u8, 0) == STARTUP_MAGIC }
+}
+pub fn startup_argc() -> usize { unsafe { r64(STARTUP_VA as *const u8, 8) as usize } }
+pub fn startup_envc() -> usize { unsafe { r64(STARTUP_VA as *const u8, 16) as usize } }
+pub fn startup_handlec() -> usize { unsafe { r64(STARTUP_VA as *const u8, 24) as usize } }
+
+/// Copy argv[i] into `dst` (returns bytes written, 0 if out of range). Offsets are
+/// in the {off,len} table at page[32..].
+pub fn startup_argv(i: usize, dst: &mut [u8]) -> usize {
+    read_entry(0, i, dst)
+}
+pub fn startup_env(i: usize, dst: &mut [u8]) -> usize {
+    read_entry(startup_argc(), i, dst)
+}
+pub fn startup_handle(i: usize) -> u64 {
+    let base = 32 + (startup_argc() + startup_envc()) * 16;
+    unsafe { r64(STARTUP_VA as *const u8, base + i * 8) }
+}
+fn read_entry(argv_base_entries: usize, i: usize, dst: &mut [u8]) -> usize {
+    let hdr = 32 + (argv_base_entries + i) * 16;
+    let off = unsafe { r64(STARTUP_VA as *const u8, hdr) } as usize;
+    let len = unsafe { r64(STARTUP_VA as *const u8, hdr + 8) } as usize;
+    let n = core::cmp::min(len, dst.len());
+    unsafe { core::ptr::copy_nonoverlapping((STARTUP_VA as usize + off) as *const u8, dst.as_mut_ptr(), n) };
+    n
+}
+
 /// The object id behind a capability slot (e.g. an Endpoint id you can send to
 /// with `send`/`recv`). Returns None for slots without a backing object.
 pub fn cap_objid(cap_slot: usize) -> Option<u64> {
@@ -648,6 +745,20 @@ pub fn find_notification() -> Option<usize> { find_cap_kind(CAP_NOTIFICATION) }
 pub fn find_region() -> Option<usize> { find_cap_kind(CAP_REGION) }
 /// Convenience: first SharedPage cap.
 pub fn find_shared_page() -> Option<usize> { find_cap_kind(CAP_SHAREDPAGE) }
+
+/// Endpoint ID behind this task's first Endpoint capability, if any. A server or
+/// client that was handed a fresh endpoint as a capability (rather than using a
+/// hard-coded id) resolves it here and then send/recv on that id.
+pub fn find_endpoint() -> Option<u64> {
+    let slot = find_cap_kind(CAP_ENDPOINT)?;
+    cap_objid(slot)
+}
+/// Endpoint ID behind the `nth` Endpoint capability (to distinguish, e.g., a
+/// server's RECV endpoint from a reply endpoint when both were granted).
+pub fn find_endpoint_nth(nth: usize) -> Option<u64> {
+    let slot = find_cap_nth(CAP_ENDPOINT, nth)?;
+    cap_objid(slot)
+}
 
 /// Rights bits (mirror of the kernel's Rights mask).
 pub const CAP_READ: u8 = 1 << 0;
