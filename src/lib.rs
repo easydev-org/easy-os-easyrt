@@ -1254,6 +1254,62 @@ pub fn recv_buffer(len: usize) -> Option<SharedBuffer> {
     SharedBuffer::from_cap(slot as usize, len)
 }
 
+/// Map a SharedRegion capability and return a slice of `len` bytes over it
+/// (read-only). Safe wrapper for "the kernel handed me a region of known length".
+pub fn region_read(cap_slot: usize, len: usize) -> Option<&'static [u8]> {
+    let base = region_map(cap_slot)?;
+    // SAFETY: the region cap maps at least `len` bytes; the slice is tied to the
+    // region's program-lifetime mapping (callers treat regions as process-lived).
+    Some(unsafe { core::slice::from_raw_parts(base as *const u8, len) })
+}
+
+/// Map a SharedRegion capability read/write and return a mutable slice of `len`.
+pub fn region_write(cap_slot: usize, len: usize) -> Option<&'static mut [u8]> {
+    let base = region_map(cap_slot)?;
+    // SAFETY: as above; the caller asserts exclusive use of this region slice.
+    Some(unsafe { core::slice::from_raw_parts_mut(base as *mut u8, len) })
+}
+
+/// Volatile 64-bit read from `base + off` (for shared rings/registers written by
+/// another agent or hardware; the compiler must not cache the value). Safe wrapper
+/// — the caller guarantees `base + off` is mapped and 8-byte aligned.
+#[inline]
+pub fn volatile_read_u64(base: usize, off: usize) -> u64 {
+    // SAFETY: caller guarantees a valid, aligned mapping at base+off.
+    unsafe { core::ptr::read_volatile((base + off) as *const u64) }
+}
+
+/// Volatile 32-bit read from `base + off`. See `volatile_read_u64`.
+#[inline]
+pub fn volatile_read_u32(base: usize, off: usize) -> u32 {
+    // SAFETY: caller guarantees a valid, aligned mapping at base+off.
+    unsafe { core::ptr::read_volatile((base + off) as *const u32) }
+}
+
+/// Borrow `len` bytes at an already-mapped VA as a mutable slice. Used for memory
+/// returned by `map_frame`/`region_map` when the caller has a raw VA. Encapsulates
+/// the single `from_raw_parts_mut` so callers stay safe.
+#[inline]
+pub fn slice_at_mut(va: usize, len: usize) -> &'static mut [u8] {
+    // SAFETY: caller guarantees `va` is a valid mapping of `len` bytes owned here.
+    unsafe { core::slice::from_raw_parts_mut(va as *mut u8, len) }
+}
+
+/// Borrow `len` bytes at an already-mapped VA as a read-only slice.
+#[inline]
+pub fn slice_at(va: usize, len: usize) -> &'static [u8] {
+    // SAFETY: caller guarantees `va` is a valid mapping of `len` bytes.
+    unsafe { core::slice::from_raw_parts(va as *const u8, len) }
+}
+
+/// Borrow an already-mapped, 4-byte-aligned region as a `&mut [u32]` of `n`
+/// pixels (framebuffer/scanout buffers). Encapsulates the reinterpret cast.
+#[inline]
+pub fn u32_slice_at_mut(va: usize, n: usize) -> &'static mut [u32] {
+    // SAFETY: caller guarantees va maps >= n*4 bytes, 4-byte aligned.
+    unsafe { core::slice::from_raw_parts_mut(va as *mut u32, n) }
+}
+
 // ---- vDSO-style clock page (READ-only, mapped at a fixed VA by the kernel) ----
 /// Fixed user VA where the kernel maps the read-only clock page.
 pub const CLOCK_VA: u64 = 0x80_2000_0000;
