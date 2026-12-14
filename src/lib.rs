@@ -290,6 +290,24 @@ pub fn call(send_ep: u64, reply_ep: u64, word: u64) -> u64 {
 /// word. The server receives the cap (last_cap_slot) and replies to THIS caller
 /// via the kernel one-shot reply binding. Used for dataspace READ_INTO/WRITE_FROM.
 // SAFETY: SYS_CALLV reads a CallDescRaw we fully initialise here.
+/// Single-word call via SYS_CALLV (no caps). Same syscall family as call_cap,
+/// which vecserver/vecclient prove works with a server that replies via
+/// sendv/send to the client's reply endpoint.
+pub fn call1v(send_ep: u64, reply_ep: u64, word: u64) -> u64 {
+    let inw = [word];
+    let mut out = [0u64; 1];
+    let mut outcaps = [0u64; 1];
+    let d = CallDescRaw {
+        send_ep, reply_ep,
+        in_words: inw.as_ptr() as u64, in_nwords: 1,
+        in_caps: core::ptr::null::<u64>() as u64, in_ncaps: 0,
+        out_words: out.as_mut_ptr() as u64, out_nwords: 1,
+        out_caps: outcaps.as_mut_ptr() as u64, out_ncaps: 0,
+    };
+    let n = unsafe { sys::raw3(sys::CALLV, &d as *const _ as u64, 0, 0) } as usize;
+    if n >= 1 { out[0] } else { 0 }
+}
+
 pub fn call_cap(send_ep: u64, reply_ep: u64, word: u64, cap_slot: usize) -> u64 {
     let inw = [word];
     let incaps = [cap_slot as u64];
@@ -1456,7 +1474,7 @@ pub fn fs_read_all(req_ep: u64, rep_ep: u64, ctl: &mut SharedPage, path: &[u8]) 
     // correctly (no shared reply endpoint that can mis-deliver).
     // 1) PATH_OPEN -> (len<<16)|1  (no data transferred).
     wr_cstr(ctl.as_mut_slice(), fs::P_PATH, path);
-    let rep = call(req_ep, rep_ep, fs::OP_PATH_OPEN);
+    let rep = call1v(req_ep, rep_ep, fs::OP_PATH_OPEN);
     if rep == 0 { return None; }
     let len = (rep >> 16) as usize;
     if len == 0 { return None; }
