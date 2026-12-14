@@ -46,6 +46,7 @@ pub mod sys {
     pub const REGION_CREATE: u64 = 60;
     pub const REGION_MAP: u64 = 61;
     pub const REGION_PHYS: u64 = 62;
+    pub const REGION_FRAME: u64 = 63;
     pub const NOTIFY: u64 = 70;
     pub const WAIT_NOTIFY: u64 = 71;
     pub const IRQ_BIND: u64 = 72;
@@ -429,6 +430,22 @@ pub fn shared_phys(cap_slot: usize) -> u64 {
 /// failure.
 pub fn region_phys(cap_slot: usize) -> u64 {
     unsafe { sys::raw3(sys::REGION_PHYS, cap_slot as u64, 0, 0) }
+}
+
+/// Host-physical address of page `p` of a SharedRegion capability. Uniform for
+/// contiguous and non-contiguous (scatter) regions — lets a VMM build a page-level
+/// EPT over a guest RAM region that is not physically contiguous (issue #1).
+pub fn region_frame(cap_slot: usize, p: usize) -> u64 {
+    unsafe { sys::raw3(sys::REGION_FRAME, cap_slot as u64, p as u64, 0) }
+}
+
+/// Create a shared region that does NOT require a physically contiguous run: the
+/// kernel backs it with individual frames. Prefer this for large guest RAM.
+/// Returns the region cap slot, or None.
+pub fn region_create_scatter(pages: u64) -> Option<usize> {
+    if pages == 0 { return None; }
+    let r = unsafe { sys::raw4(sys::REGION_CREATE, pages, u64::MAX, 0, 0) };
+    if r == u64::MAX { None } else { Some(r as usize) }
 }
 
 /// A shared page mapped into this task. Constructing one requires a cap slot that
