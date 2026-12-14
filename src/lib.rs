@@ -1211,8 +1211,15 @@ impl SharedBuffer {
     pub fn create(bytes: usize) -> Option<SharedBuffer> {
         if bytes == 0 { return None; }
         let pages = ((bytes + 4095) / 4096) as u64;
-        let u = untyped_create(pages)?;
-        let r = region_create_from_untyped(u, 0, pages)?;
+        // Prefer a scatter region (frames allocated individually) so a multi-MB
+        // buffer does not require one physically-contiguous run — fragmentation
+        // must not block, e.g., a 1.6 MB VMM image. Fall back to a contiguous
+        // untyped only if scatter is unavailable. The client still sees one
+        // contiguous VA (region_map guarantees that); only the physical backing
+        // may be scattered.
+        let r = region_create_scatter(pages)
+            .or_else(|| untyped_create(pages)
+                .and_then(|u| region_create_from_untyped(u, 0, pages)))?;
         let base = region_map(r)? as *mut u8;
         Some(SharedBuffer { cap_slot: r, base, len: bytes })
     }
@@ -1334,6 +1341,63 @@ pub fn u32_slice_at_mut(va: usize, n: usize) -> &'static mut [u32] {
 // per-chunk IPC. Only small control (path + length) goes in the shared control
 // page and the IPC word. These constants live here so the fs server and every
 // client agree and cannot drift.
+/// TCP "terminal" session protocol (single source of truth) — Genode-style
+/// synchronous bulk transfer. The netstack is a separate component exposing a
+/// byte stream over TCP. A client shares ONE data dataspace (SharedBuffer) with
+/// it; `read`/`write` RPCs carry only a LENGTH, and the bytes move through the
+/// shared buffer — never through the IPC message. Control RPCs (open/close) are
+/// plain synchronous calls with the open spec string in the control page.
+pub mod tcp {
+    /// Control-page offset for the NUL-terminated open spec:
+    ///   "listen:7"        listen on TCP port 7
+    ///   "connect:10.0.2.2:7"  connect to 10.0.2.2:7
+    pub const P_SPEC: usize = 1024;
+    /// Control-page offset (u64) = requested byte count for read/write.
+    pub const P_LEN: usize = 1304;
+
+    pub const OP_OPEN: u64 = u64::MAX - 40;   // -41: spec at P_SPEC -> 1 ok / 0 fail
+    pub const OP_CLOSE: u64 = u64::MAX - 41;  // -42
+    pub const OP_READ: u64 = u64::MAX - 42;   // -43: +SharedBuffer, count at P_LEN -> bytes read
+    pub const OP_WRITE: u64 = u64::MAX - 43;  // -44: +SharedBuffer, count at P_LEN -> bytes written
+    pub const OP_STATE: u64 = u64::MAX - 44;  // -45: -> 1 connected / 0 not
+}
+
+/// Client: open a TCP terminal. `spec` = "listen:PORT" or "connect:IP:PORT".
+/// Returns true if the session is up (listening / connected).
+pub fn tcp_open(req_ep: u64, rep_ep: u64, ctl: &mut SharedPage, spec: &[u8]) -> bool {
+    wr_cstr(ctl.as_mut_slice(), tcp::P_SPEC, spec);
+    send(req_ep, tcp::OP_OPEN);
+    recv(rep_ep) != 0
+}
+
+/// Client: write `n` bytes from the SHARED buffer to the TCP stream. The buffer
+/// must be the same one shared for this session. Returns bytes accepted.
+pub fn tcp_write(req_ep: u64, rep_ep: u64, ctl: &mut SharedPage, buf: &SharedBuffer, n: usize) -> u64 {
+    wr_u64(ctl.as_mut_slice(), tcp::P_LEN, n as u64);
+    send_cap(req_ep, tcp::OP_WRITE, buf.cap_slot());
+    recv(rep_ep)
+}
+
+/// Client: read up to `n` bytes from the TCP stream into the shared buffer.
+/// Returns bytes read (0 = nothing available).
+pub fn tcp_read(req_ep: u64, rep_ep: u64, ctl: &mut SharedPage, buf: &SharedBuffer, n: usize) -> u64 {
+    wr_u64(ctl.as_mut_slice(), tcp::P_LEN, n as u64);
+    send_cap(req_ep, tcp::OP_READ, buf.cap_slot());
+    recv(rep_ep)
+}
+
+/// Client: is the session connected?
+pub fn tcp_connected(req_ep: u64, rep_ep: u64) -> bool {
+    send(req_ep, tcp::OP_STATE);
+    recv(rep_ep) != 0
+}
+
+/// Client: close the TCP terminal.
+pub fn tcp_close(req_ep: u64, rep_ep: u64) {
+    send(req_ep, tcp::OP_CLOSE);
+    let _ = recv(rep_ep);
+}
+
 pub mod fs {
     /// Control-page offset where the client writes the NUL-terminated path.
     pub const P_PATH: usize = 1024;
