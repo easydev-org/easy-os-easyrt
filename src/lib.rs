@@ -294,33 +294,20 @@ pub fn call(send_ep: u64, reply_ep: u64, word: u64) -> u64 {
 /// which vecserver/vecclient prove works with a server that replies via
 /// sendv/send to the client's reply endpoint.
 pub fn call1v(send_ep: u64, reply_ep: u64, word: u64) -> u64 {
+    let sess = Session::new(send_ep, reply_ep);
     let inw = [word];
     let mut out = [0u64; 1];
-    let mut outcaps = [0u64; 1];
-    let d = CallDescRaw {
-        send_ep, reply_ep,
-        in_words: inw.as_ptr() as u64, in_nwords: 1,
-        in_caps: core::ptr::null::<u64>() as u64, in_ncaps: 0,
-        out_words: out.as_mut_ptr() as u64, out_nwords: 1,
-        out_caps: outcaps.as_mut_ptr() as u64, out_ncaps: 0,
-    };
-    let n = unsafe { sys::raw3(sys::CALLV, &d as *const _ as u64, 0, 0) } as usize;
+    let mut outcaps = [0usize; 1];
+    let n = sess.callv(&inw, &[], &mut out, &mut outcaps).unwrap_or(0);
     if n >= 1 { out[0] } else { 0 }
 }
 
 pub fn call_cap(send_ep: u64, reply_ep: u64, word: u64, cap_slot: usize) -> u64 {
+    let sess = Session::new(send_ep, reply_ep);
     let inw = [word];
-    let incaps = [cap_slot as u64];
     let mut out = [0u64; 1];
-    let mut outcaps = [0u64; 1];
-    let d = CallDescRaw {
-        send_ep, reply_ep,
-        in_words: inw.as_ptr() as u64, in_nwords: 1,
-        in_caps: incaps.as_ptr() as u64, in_ncaps: 1,
-        out_words: out.as_mut_ptr() as u64, out_nwords: 1,
-        out_caps: outcaps.as_mut_ptr() as u64, out_ncaps: 0,
-    };
-    let n = unsafe { sys::raw3(sys::CALLV, &d as *const _ as u64, 0, 0) } as usize;
+    let mut outcaps = [0usize; 1];
+    let n = sess.callv(&inw, &[cap_slot], &mut out, &mut outcaps).unwrap_or(0);
     if n >= 1 { out[0] } else { 0 }
 }
 
