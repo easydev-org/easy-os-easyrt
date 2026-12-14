@@ -1310,6 +1310,68 @@ pub fn u32_slice_at_mut(va: usize, n: usize) -> &'static mut [u32] {
     unsafe { core::slice::from_raw_parts_mut(va as *mut u32, n) }
 }
 
+// ---- Filesystem client/server protocol (single source of truth) ----
+//
+// Dataspace model (seL4/Genode): BULK file data travels through a SharedBuffer
+// (a shared-region capability the client passes to the fs server), NOT through
+// per-chunk IPC. Only small control (path + length) goes in the shared control
+// page and the IPC word. These constants live here so the fs server and every
+// client agree and cannot drift.
+pub mod fs {
+    /// Control-page offset where the client writes the NUL-terminated path.
+    pub const P_PATH: usize = 1024;
+    /// Control-page offset where the client writes the destination buffer size (u64).
+    pub const P_BUFLEN: usize = 1304;
+    /// Data-page offset the legacy chunk protocol uses for a chunk (kept for the
+    /// small in-page self-test harnesses; the dataspace path never uses it).
+    pub const P_DATA: usize = 512;
+
+    // Op codes (match `0u64.wrapping_sub(n)`).
+    pub const OP_STOP: u64 = u64::MAX;              // -1
+    pub const OP_PATH_OPEN: u64 = u64::MAX - 9;     // -10
+    pub const OP_READ_INTO: u64 = u64::MAX - 19;    // -20  (dataspace: read whole file into a SharedBuffer)
+}
+
+/// Server side: given the shared control page and the request word, if this is a
+/// dataspace read, return (path, capacity, mapped destination buffer). The client
+/// must have written the path at P_PATH and capacity at P_BUFLEN, and passed the
+/// destination SharedBuffer capability with the request.
+pub fn fs_recv_read(ctl: &[u8]) -> Option<(&[u8], usize, SharedBuffer)> {
+    let cap = rd_u64(ctl, fs::P_BUFLEN) as usize;
+    if cap == 0 { return None; }
+    let path = rd_cstr(ctl, fs::P_PATH);
+    let buf = recv_buffer(cap)?;
+    // Reborrow the path with the page's lifetime (ctl aliases the same page).
+    // SAFETY: path points into the mapped control page which lives for the process;
+    // this returns a slice over it (callers use it only within this request).
+    let path: &[u8] = unsafe { core::slice::from_raw_parts(path.as_ptr(), path.len()) };
+    Some((path, cap, buf))
+}
+
+/// Client side: read the whole file at `path` into a freshly created SharedBuffer
+/// via the dataspace protocol (PATH_OPEN returns the size, then ONE READ_INTO
+/// carries the buffer capability and the server fills it — no chunk loop).
+/// `ctl` is the shared control page (SharedPage#0, shared with the fs server).
+/// Returns (buffer, len) where buffer.as_slice()[..len] is the file, or None.
+pub fn fs_read_all(req_ep: u64, rep_ep: u64, ctl: &mut SharedPage, path: &[u8]) -> Option<(SharedBuffer, usize)> {
+    // 1) PATH_OPEN -> (len<<16)|1  (no data transferred).
+    wr_cstr(ctl.as_mut_slice(), fs::P_PATH, path);
+    send(req_ep, fs::OP_PATH_OPEN);
+    let rep = recv(rep_ep);
+    if rep == 0 { return None; }
+    let len = (rep >> 16) as usize;
+    if len == 0 { return None; }
+    // 2) Create a buffer big enough, hand its capability to the server with the
+    //    READ_INTO request; the server decodes the file straight into it.
+    let mut buf = SharedBuffer::create(len)?;
+    wr_cstr(ctl.as_mut_slice(), fs::P_PATH, path);
+    wr_u64(ctl.as_mut_slice(), fs::P_BUFLEN, len as u64);
+    send_cap(req_ep, fs::OP_READ_INTO, buf.cap_slot());
+    let got = recv(rep_ep) as usize;
+    if got != len { return None; }
+    Some((buf, len))
+}
+
 // ---- vDSO-style clock page (READ-only, mapped at a fixed VA by the kernel) ----
 /// Fixed user VA where the kernel maps the read-only clock page.
 pub const CLOCK_VA: u64 = 0x80_2000_0000;
