@@ -1367,10 +1367,10 @@ pub mod tcp {
 /// Client: open a TCP terminal. `spec` = "listen:PORT" or "connect:IP:PORT"
 /// (dotted IPv4). Encoded in two words (spec <= 15 bytes). Returns true if up.
 pub fn tcp_open(req_ep: u64, rep_ep: u64, spec: &[u8]) -> bool {
-    let n = core::cmp::min(spec.len(), 15);
-    let mut w = [tcp::OP_OPEN, 0u64, 0u64];
+    let n = core::cmp::min(spec.len(), 31);
+    let mut w = [tcp::OP_OPEN, 0u64, 0u64, 0u64, 0u64];
     for (i, &b) in spec[..n].iter().enumerate() { w[1 + i/8] |= (b as u64) << ((i % 8) * 8); }
-    sendv(req_ep, &w[..3]);
+    sendv(req_ep, &w[..5]);
     recv(rep_ep) != 0
 }
 
