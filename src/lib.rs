@@ -1461,17 +1461,13 @@ pub const FS_BUF_PATH_MAX: usize = 256;
 /// single reply word. The server maps the SAME pages (recv_buffer) and replies to
 /// THIS caller via the one-shot reply capability — fully concurrent-safe.
 pub fn fs_buf_call(req_ep: u64, rep_ep: u64, op: u64, buf: &SharedBuffer) -> u64 {
-    // ONE packed word (op<<32 | buflen) + the buffer cap: exactly the proven
-    // single-word Call/CallV transport shape (call_cap), which the kernel routes
-    // reliably via the one-shot reply capability. Multi-word CallV mis-routed
-    // replies on this kernel build, so we keep the request to a single word.
+    // ONE packed word (op<<32 | buflen) + the buffer cap, sent with the plain
+    // send/recv transport (the proven product path: fs_read_all/fs_write_all on
+    // 24d632e). The path lives INSIDE the caller's buffer, so the shared endpoint
+    // carries no state; the server wraps each request in a serialized region.
     let word = ((op & 0xffff_ffff) << 32) | (buf.len() as u64 & 0xffff_ffff);
-    let sess = Session::new(req_ep, rep_ep);
-    let inw = [word];
-    let mut out = [0u64; 1];
-    let mut oc = [0usize; 1];
-    let n = sess.callv(&inw, &[buf.cap_slot()], &mut out, &mut oc).unwrap_or(0);
-    if n >= 1 { out[0] } else { 0 }
+    send_cap(req_ep, word, buf.cap_slot());
+    recv(rep_ep)
 }
 
 /// Client side: read the whole file at `path` into a freshly created SharedBuffer
