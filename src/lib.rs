@@ -1466,8 +1466,12 @@ pub fn fs_buf_call(req_ep: u64, rep_ep: u64, op: u64, buf: &SharedBuffer) -> u64
     // 24d632e). The path lives INSIDE the caller's buffer, so the shared endpoint
     // carries no state; the server wraps each request in a serialized region.
     let word = ((op & 0xffff_ffff) << 32) | (buf.len() as u64 & 0xffff_ffff);
-    send_cap(req_ep, word, buf.cap_slot());
-    recv(rep_ep)
+    let sess = Session::new(req_ep, rep_ep);
+    let inw = [word];
+    let mut out = [0u64; 1];
+    let mut oc = [0usize; 1];
+    let n = sess.callv(&inw, &[buf.cap_slot()], &mut out, &mut oc).unwrap_or(0);
+    if n >= 1 { out[0] } else { 0 }
 }
 
 /// Client side: read the whole file at `path` into a freshly created SharedBuffer
