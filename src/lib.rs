@@ -1103,6 +1103,157 @@ where
     }
 }
 
+// ---- Safe little-endian codecs over byte slices ----
+//
+// Every server used to redefine its own `fn rd64(p: *const u8, off)` / `wr64(...)`
+// over raw pointers, forcing each call site into `unsafe`. These operate on plain
+// `&[u8]` / `&mut [u8]` (a `SharedPage`/`SharedBuffer` slice or a parsed buffer)
+// and are fully safe: reads past the end return 0 (never fault); writes past the
+// end are ignored.
+
+#[inline]
+pub fn rd_u8(b: &[u8], o: usize) -> u8 { *b.get(o).unwrap_or(&0) }
+
+#[inline]
+pub fn rd_u16(b: &[u8], o: usize) -> u16 {
+    if o + 2 > b.len() { return 0; }
+    u16::from_le_bytes([b[o], b[o + 1]])
+}
+
+#[inline]
+pub fn rd_u32(b: &[u8], o: usize) -> u32 {
+    if o + 4 > b.len() { return 0; }
+    u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+}
+
+#[inline]
+pub fn rd_u64(b: &[u8], o: usize) -> u64 {
+    if o + 8 > b.len() { return 0; }
+    let mut a = [0u8; 8];
+    a.copy_from_slice(&b[o..o + 8]);
+    u64::from_le_bytes(a)
+}
+
+#[inline]
+pub fn wr_u8(b: &mut [u8], o: usize, v: u8) { if o < b.len() { b[o] = v; } }
+
+#[inline]
+pub fn wr_u16(b: &mut [u8], o: usize, v: u16) {
+    if o + 2 <= b.len() { b[o..o + 2].copy_from_slice(&v.to_le_bytes()); }
+}
+
+#[inline]
+pub fn wr_u32(b: &mut [u8], o: usize, v: u32) {
+    if o + 4 <= b.len() { b[o..o + 4].copy_from_slice(&v.to_le_bytes()); }
+}
+
+#[inline]
+pub fn wr_u64(b: &mut [u8], o: usize, v: u64) {
+    if o + 8 <= b.len() { b[o..o + 8].copy_from_slice(&v.to_le_bytes()); }
+}
+
+/// Read a NUL-terminated string starting at `off` (max 255 bytes), no NUL.
+#[inline]
+pub fn rd_cstr(b: &[u8], off: usize) -> &[u8] {
+    if off >= b.len() { return &[]; }
+    let s = &b[off..];
+    let n = core::cmp::min(s.len(), 255);
+    let mut end = 0usize;
+    while end < n { if s[end] == 0 { break; } end += 1; }
+    &s[..end]
+}
+
+/// Write `s` + NUL at `off` in `b`.
+#[inline]
+pub fn wr_cstr(b: &mut [u8], off: usize, s: &[u8]) {
+    let n = core::cmp::min(s.len(), 255);
+    if off + n + 1 > b.len() { return; }
+    b[off..off + n].copy_from_slice(&s[..n]);
+    b[off + n] = 0;
+}
+
+// ---- SharedBuffer: a multi-page zero-copy data channel (no 4 KiB limit) ----
+//
+// seL4/Genode-style large-data transport: the whole buffer lives in shared
+// memory. The creator allocates it from untyped memory; its capability can be
+// handed to the peer over RPC (it carries GRANT). Both sides map the SAME
+// physical pages, so reads/writes are zero-copy and size is bounded only by
+// memory, not by MSG_WORDS or one page. IPC carries only the control words + the
+// buffer capability; the bytes never travel through the message.
+
+/// A multi-page shared byte buffer backed by a SharedRegion.
+pub struct SharedBuffer {
+    cap_slot: usize,
+    base: *mut u8,
+    len: usize,
+}
+
+impl SharedBuffer {
+    /// Create a shared buffer of at least `bytes` bytes (page-rounded), backed by
+    /// fresh untyped memory, mapped read/write.
+    pub fn create(bytes: usize) -> Option<SharedBuffer> {
+        if bytes == 0 { return None; }
+        let pages = ((bytes + 4095) / 4096) as u64;
+        let u = untyped_create(pages)?;
+        let r = region_create_from_untyped(u, 0, pages)?;
+        let base = region_map(r)? as *mut u8;
+        Some(SharedBuffer { cap_slot: r, base, len: bytes })
+    }
+
+    /// Map an existing SharedRegion capability (delivered with an RPC by the peer)
+    /// read/write as a buffer of `len` usable bytes.
+    pub fn from_cap(cap_slot: usize, len: usize) -> Option<SharedBuffer> {
+        let base = region_map(cap_slot)? as *mut u8;
+        Some(SharedBuffer { cap_slot, base, len })
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: the kernel mapped `len` bytes at `base` (region is >= len).
+        unsafe { core::slice::from_raw_parts(self.base, self.len) }
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: as above; exclusive access via &mut self.
+        unsafe { core::slice::from_raw_parts_mut(self.base, self.len) }
+    }
+
+    #[inline]
+    pub fn base(&self) -> usize { self.base as usize }
+    #[inline]
+    pub fn len(&self) -> usize { self.len }
+    #[inline]
+    pub fn is_empty(&self) -> bool { self.len == 0 }
+    #[inline]
+    pub fn cap_slot(&self) -> usize { self.cap_slot }
+}
+
+impl Session {
+    /// Call a server passing a shared buffer BY CAPABILITY (zero-copy). `words`
+    /// carries the opcode and small scalar params; the buffer's region cap is
+    /// attached as the input capability and `buf.len()` is appended as the last
+    /// word. The server maps the SAME pages (`recv_buffer`) and reads/writes them.
+    pub fn call_buffer(&self, op: u32, words: &[u64], buf: &SharedBuffer) -> u64 {
+        let mut inw = [0u64; MSG_WORDS - 1];
+        let mut n = 0usize;
+        for &w in words.iter().take(MSG_WORDS - 2) { inw[n] = w; n += 1; }
+        inw[n] = buf.len() as u64; n += 1;
+        let mut out = [0u64; 1];
+        let in_caps = [buf.cap_slot()];
+        let _ = self.rpc_v_caps(op, &inw[..n], &in_caps, &mut out, &mut []);
+        out[0]
+    }
+}
+
+/// Server-side: map the shared buffer capability delivered with the most recent
+/// request (obtained via `last_cap_slot`), of `len` usable bytes, read/write.
+pub fn recv_buffer(len: usize) -> Option<SharedBuffer> {
+    let slot = last_cap_slot();
+    if slot < 0 { return None; }
+    SharedBuffer::from_cap(slot as usize, len)
+}
+
 // ---- vDSO-style clock page (READ-only, mapped at a fixed VA by the kernel) ----
 /// Fixed user VA where the kernel maps the read-only clock page.
 pub const CLOCK_VA: u64 = 0x80_2000_0000;
