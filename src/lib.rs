@@ -286,6 +286,26 @@ pub fn call(send_ep: u64, reply_ep: u64, word: u64) -> u64 {
     unsafe { sys::raw3(sys::CALL, send_ep, reply_ep, word) }
 }
 
+/// seL4-style Call carrying ONE input capability + the op word, returns the reply
+/// word. The server receives the cap (last_cap_slot) and replies to THIS caller
+/// via the kernel one-shot reply binding. Used for dataspace READ_INTO/WRITE_FROM.
+// SAFETY: SYS_CALLV reads a CallDescRaw we fully initialise here.
+pub fn call_cap(send_ep: u64, reply_ep: u64, word: u64, cap_slot: usize) -> u64 {
+    let inw = [word];
+    let incaps = [cap_slot as u64];
+    let mut out = [0u64; 1];
+    let mut outcaps = [0u64; 1];
+    let d = CallDescRaw {
+        send_ep, reply_ep,
+        in_words: inw.as_ptr() as u64, in_nwords: 1,
+        in_caps: incaps.as_ptr() as u64, in_ncaps: 1,
+        out_words: out.as_mut_ptr() as u64, out_nwords: 1,
+        out_caps: outcaps.as_mut_ptr() as u64, out_ncaps: 0,
+    };
+    let n = unsafe { sys::raw3(sys::CALLV, &d as *const _ as u64, 0, 0) } as usize;
+    if n >= 1 { out[0] } else { 0 }
+}
+
 /// Reply to the caller of the last received `Call` via the kernel's one-shot
 /// reply capability. No endpoint argument — the destination is fixed to the
 /// actual caller, so a server cannot reply to an arbitrary endpoint. Returns true
@@ -1431,10 +1451,12 @@ pub fn fs_recv_read(ctl: &[u8]) -> Option<(&[u8], usize, SharedBuffer)> {
 /// `ctl` is the shared control page (SharedPage#0, shared with the fs server).
 /// Returns (buffer, len) where buffer.as_slice()[..len] is the file, or None.
 pub fn fs_read_all(req_ep: u64, rep_ep: u64, ctl: &mut SharedPage, path: &[u8]) -> Option<(SharedBuffer, usize)> {
+    // Phase 3: use seL4-style Call/Reply. The server replies to THIS caller via
+    // the kernel one-shot reply binding, so concurrent fs clients are demuxed
+    // correctly (no shared reply endpoint that can mis-deliver).
     // 1) PATH_OPEN -> (len<<16)|1  (no data transferred).
     wr_cstr(ctl.as_mut_slice(), fs::P_PATH, path);
-    send(req_ep, fs::OP_PATH_OPEN);
-    let rep = recv(rep_ep);
+    let rep = call(req_ep, rep_ep, fs::OP_PATH_OPEN);
     if rep == 0 { return None; }
     let len = (rep >> 16) as usize;
     if len == 0 { return None; }
@@ -1443,8 +1465,7 @@ pub fn fs_read_all(req_ep: u64, rep_ep: u64, ctl: &mut SharedPage, path: &[u8]) 
     let mut buf = SharedBuffer::create(len)?;
     wr_cstr(ctl.as_mut_slice(), fs::P_PATH, path);
     wr_u64(ctl.as_mut_slice(), fs::P_BUFLEN, len as u64);
-    send_cap(req_ep, fs::OP_READ_INTO, buf.cap_slot());
-    let got = recv(rep_ep) as usize;
+    let got = call_cap(req_ep, rep_ep, fs::OP_READ_INTO, buf.cap_slot()) as usize;
     if got != len { return None; }
     Some((buf, len))
 }
@@ -1463,8 +1484,7 @@ pub fn fs_write_all(req_ep: u64, rep_ep: u64, ctl: &mut SharedPage, path: &[u8],
     dst.copy_from_slice(data);
     wr_cstr(ctl.as_mut_slice(), fs::P_PATH, path);
     wr_u64(ctl.as_mut_slice(), fs::P_BUFLEN, len as u64);
-    send_cap(req_ep, fs::OP_WRITE_FROM, buf.cap_slot());
-    (recv(rep_ep) as usize) == len
+    (call_cap(req_ep, rep_ep, fs::OP_WRITE_FROM, buf.cap_slot()) as usize) == len
 }
 
 // ---- vDSO-style clock page (READ-only, mapped at a fixed VA by the kernel) ----
