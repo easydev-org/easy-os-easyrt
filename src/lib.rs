@@ -1432,6 +1432,7 @@ pub mod fs {
     pub const OP_PATH_OPEN: u64 = u64::MAX - 9;     // -10
     pub const OP_READ_INTO: u64 = u64::MAX - 19;    // -20  (dataspace: read whole file into a SharedBuffer)
     pub const OP_WRITE_FROM: u64 = u64::MAX - 18;   // -19  (dataspace: write a whole file from a SharedBuffer)
+    pub const OP_SIZE: u64 = u64::MAX - 20;         // -21  (stateless: reply = file size for the path in the buffer)
 }
 
 /// Server side: given the shared control page and the request word, if this is a
@@ -1450,46 +1451,66 @@ pub fn fs_recv_read(ctl: &[u8]) -> Option<(&[u8], usize, SharedBuffer)> {
     Some((path, cap, buf))
 }
 
-/// Client side: read the whole file at `path` into a freshly created SharedBuffer
-/// via the dataspace protocol (PATH_OPEN returns the size, then ONE READ_INTO
-/// carries the buffer capability and the server fills it — no chunk loop).
-/// `ctl` is the shared control page (SharedPage#0, shared with the fs server).
-/// Returns (buffer, len) where buffer.as_slice()[..len] is the file, or None.
-pub fn fs_read_all(req_ep: u64, rep_ep: u64, ctl: &mut SharedPage, path: &[u8]) -> Option<(SharedBuffer, usize)> {
-    // Phase 3: use seL4-style Call/Reply. The server replies to THIS caller via
-    // the kernel one-shot reply binding, so concurrent fs clients are demuxed
-    // correctly (no shared reply endpoint that can mis-deliver).
-    // 1) PATH_OPEN -> (len<<16)|1  (no data transferred).
-    wr_cstr(ctl.as_mut_slice(), fs::P_PATH, path);
-    let rep = call1v(req_ep, rep_ep, fs::OP_PATH_OPEN);
-    if rep == 0 { return None; }
-    let len = (rep >> 16) as usize;
-    if len == 0 { return None; }
-    // 2) Create a buffer big enough, hand its capability to the server with the
-    //    READ_INTO request; the server decodes the file straight into it.
-    let mut buf = SharedBuffer::create(len)?;
-    wr_cstr(ctl.as_mut_slice(), fs::P_PATH, path);
-    wr_u64(ctl.as_mut_slice(), fs::P_BUFLEN, len as u64);
-    let got = call_cap(req_ep, rep_ep, fs::OP_READ_INTO, buf.cap_slot()) as usize;
-    if got != len { return None; }
-    Some((buf, len))
+/// Byte offset (in an fs data SharedBuffer) where the file data begins for a
+/// WRITE, and the reserved region for the NUL-terminated path for a READ/WRITE.
+/// Keeping the path IN the caller's own buffer (not a shared control page) makes
+/// the protocol fully stateless and safe for concurrent clients.
+pub const FS_BUF_PATH_MAX: usize = 256;
+
+/// One dataspace RPC: send [op, buflen] words + the buffer capability, receive a
+/// single reply word. The server maps the SAME pages (recv_buffer) and replies to
+/// THIS caller via the one-shot reply capability — fully concurrent-safe.
+pub fn fs_buf_call(req_ep: u64, rep_ep: u64, op: u64, buf: &SharedBuffer) -> u64 {
+    let sess = Session::new(req_ep, rep_ep);
+    let inw = [op, buf.len() as u64];
+    let mut out = [0u64; 1];
+    let mut oc = [0usize; 1];
+    let n = sess.callv(&inw, &[buf.cap_slot()], &mut out, &mut oc).unwrap_or(0);
+    if n >= 1 { out[0] } else { 0 }
 }
 
-/// Client: write `data` to `path` on the fs server in ONE dataspace transfer. We
-/// copy the bytes into a fresh SharedBuffer, hand its capability to the server
-/// with WRITE_FROM, and get back the number of bytes committed. Returns true if
-/// the whole file was written.
-pub fn fs_write_all(req_ep: u64, rep_ep: u64, ctl: &mut SharedPage, path: &[u8], data: &[u8]) -> bool {
+/// Client side: read the whole file at `path` into a freshly created SharedBuffer
+/// via the STATELESS dataspace protocol. Phase 1 (OP_SIZE) asks the size using a
+/// path-only buffer; phase 2 (OP_READ_INTO) hands a buffer big enough and the
+/// server decodes the file straight into bytes [0..size]. No shared control page,
+/// so any number of clients may read concurrently (each has its own buffer).
+/// Returns (buffer, size) where buffer.as_slice()[..size] is the file.
+pub fn fs_read_all(req_ep: u64, rep_ep: u64, _ctl: &mut SharedPage, path: &[u8]) -> Option<(SharedBuffer, usize)> {
+    if path.len() + 1 > FS_BUF_PATH_MAX { return None; }
+    // Phase 1: size query (path-only buffer).
+    let mut q = SharedBuffer::create(FS_BUF_PATH_MAX)?;
+    wr_cstr(q.as_mut_slice(), 0, path);
+    let size = fs_buf_call(req_ep, rep_ep, fs::OP_SIZE, &q) as usize;
+    if size == 0 { return None; }
+    // Phase 2: allocate max(PATH, size) so the path fits, then the server parses
+    // the path and overwrites [0..size] with the file.
+    let cap = core::cmp::max(FS_BUF_PATH_MAX, size);
+    let mut buf = SharedBuffer::create(cap)?;
+    wr_cstr(buf.as_mut_slice(), 0, path);
+    let got = fs_buf_call(req_ep, rep_ep, fs::OP_READ_INTO, &buf) as usize;
+    if got != size { return None; }
+    Some((buf, size))
+}
+
+/// Client: write `data` to `path` on the fs server in ONE stateless dataspace
+/// transfer. Path goes at [0..PATH], data at [PATH..PATH+len]. Returns true if the
+/// whole file was written.
+pub fn fs_write_all(req_ep: u64, rep_ep: u64, _ctl: &mut SharedPage, path: &[u8], data: &[u8]) -> bool {
     let len = data.len();
-    if len == 0 { return false; }
-    let buf = match SharedBuffer::create(len) { Some(b) => b, None => return false };
-    buf.as_slice(); // (no-op to silence; buffer is written below via a mutable alias)
-    // SAFETY: `buf` owns a fresh region we just mapped; we are its sole writer here.
-    let dst = unsafe { core::slice::from_raw_parts_mut(buf.base() as *mut u8, len) };
-    dst.copy_from_slice(data);
-    wr_cstr(ctl.as_mut_slice(), fs::P_PATH, path);
-    wr_u64(ctl.as_mut_slice(), fs::P_BUFLEN, len as u64);
-    (call_cap(req_ep, rep_ep, fs::OP_WRITE_FROM, buf.cap_slot()) as usize) == len
+    if len == 0 || path.len() + 1 > FS_BUF_PATH_MAX { return false; }
+    let cap = FS_BUF_PATH_MAX + len;
+    let mut buf = match SharedBuffer::create(cap) { Some(b) => b, None => return false };
+    wr_cstr(buf.as_mut_slice(), 0, path);
+    buf.as_mut_slice()[FS_BUF_PATH_MAX..FS_BUF_PATH_MAX + len].copy_from_slice(data);
+    (fs_buf_call(req_ep, rep_ep, fs::OP_WRITE_FROM, &buf) as usize) == len
+}
+
+/// Server side: map the shared buffer delivered with the current request, of
+/// `buflen` usable bytes, read/write. Thin wrapper over recv_buffer for the
+/// stateless protocol (the length is the request's second word).
+pub fn fs_server_buf(buflen: usize) -> Option<SharedBuffer> {
+    if buflen < FS_BUF_PATH_MAX { return None; }
+    recv_buffer(buflen)
 }
 
 // ---- vDSO-style clock page (READ-only, mapped at a fixed VA by the kernel) ----
