@@ -1348,18 +1348,14 @@ pub fn u32_slice_at_mut(va: usize, n: usize) -> &'static mut [u32] {
 /// shared buffer — never through the IPC message. Control RPCs (open/close) are
 /// plain synchronous calls with the open spec string in the control page.
 pub mod tcp {
-    /// Control-page offset for the NUL-terminated open spec:
-    ///   "listen:7"        listen on TCP port 7
-    ///   "connect:10.0.2.2:7"  connect to 10.0.2.2:7
-    pub const P_SPEC: usize = 1024;
-    /// Control-page offset (u64) = requested byte count for read/write.
-    pub const P_LEN: usize = 1304;
-
-    pub const OP_OPEN: u64 = u64::MAX - 40;   // -41: spec at P_SPEC -> 1 ok / 0 fail
-    pub const OP_CLOSE: u64 = u64::MAX - 41;  // -42
-    pub const OP_READ: u64 = u64::MAX - 42;   // -43: +SharedBuffer, count at P_LEN -> bytes read
-    pub const OP_WRITE: u64 = u64::MAX - 43;  // -44: +SharedBuffer, count at P_LEN -> bytes written
-    pub const OP_STATE: u64 = u64::MAX - 44;  // -45: -> 1 connected / 0 not
+    // TCP-terminal RPC opcodes. Small tags (not u64::MAX-n) so a READ/WRITE can
+    // pack the byte count into the high 32 bits of the request word:
+    //   w = OP | (len << 32)
+    pub const OP_OPEN: u64 = 0x7401;  // words[1..] = NUL-terminated open spec
+    pub const OP_CLOSE: u64 = 0x7402; // -> 0
+    pub const OP_READ: u64 = 0x7403;  // +SharedBuffer cap, len high32 -> bytes read
+    pub const OP_WRITE: u64 = 0x7404; // +SharedBuffer cap, len high32 -> bytes written
+    pub const OP_STATE: u64 = 0x7405; // -> 1 connected / 0 not
 }
 
 /// Client: open a TCP terminal. `spec` = "listen:PORT" or "connect:IP:PORT".
