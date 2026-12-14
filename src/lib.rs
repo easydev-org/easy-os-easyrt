@@ -1364,25 +1364,27 @@ pub mod tcp {
 
 /// Client: open a TCP terminal. `spec` = "listen:PORT" or "connect:IP:PORT".
 /// Returns true if the session is up (listening / connected).
-pub fn tcp_open(req_ep: u64, rep_ep: u64, ctl: &mut SharedPage, spec: &[u8]) -> bool {
-    wr_cstr(ctl.as_mut_slice(), tcp::P_SPEC, spec);
-    send(req_ep, tcp::OP_OPEN);
+/// Client: open a TCP terminal. `spec` = "listen:PORT" or "connect:IP:PORT"
+/// (dotted IPv4). Encoded in two words (spec <= 15 bytes). Returns true if up.
+pub fn tcp_open(req_ep: u64, rep_ep: u64, spec: &[u8]) -> bool {
+    let n = core::cmp::min(spec.len(), 15);
+    let mut w = [tcp::OP_OPEN, 0u64, 0u64];
+    for (i, &b) in spec[..n].iter().enumerate() { w[1 + i/8] |= (b as u64) << ((i % 8) * 8); }
+    sendv(req_ep, &w[..3]);
     recv(rep_ep) != 0
 }
 
-/// Client: write `n` bytes from the SHARED buffer to the TCP stream. The buffer
-/// must be the same one shared for this session. Returns bytes accepted.
-pub fn tcp_write(req_ep: u64, rep_ep: u64, ctl: &mut SharedPage, buf: &SharedBuffer, n: usize) -> u64 {
-    wr_u64(ctl.as_mut_slice(), tcp::P_LEN, n as u64);
-    send_cap(req_ep, tcp::OP_WRITE, buf.cap_slot());
+/// Client: write `n` bytes from the SHARED buffer to the TCP stream. Returns bytes
+/// accepted (0 = would block / closed).
+pub fn tcp_write(req_ep: u64, rep_ep: u64, buf: &SharedBuffer, n: usize) -> u64 {
+    send_cap(req_ep, tcp::OP_WRITE | ((n as u64) << 32), buf.cap_slot());
     recv(rep_ep)
 }
 
-/// Client: read up to `n` bytes from the TCP stream into the shared buffer.
+/// Client: read up to `n` bytes from the TCP stream into the SHARED buffer.
 /// Returns bytes read (0 = nothing available).
-pub fn tcp_read(req_ep: u64, rep_ep: u64, ctl: &mut SharedPage, buf: &SharedBuffer, n: usize) -> u64 {
-    wr_u64(ctl.as_mut_slice(), tcp::P_LEN, n as u64);
-    send_cap(req_ep, tcp::OP_READ, buf.cap_slot());
+pub fn tcp_read(req_ep: u64, rep_ep: u64, buf: &SharedBuffer, n: usize) -> u64 {
+    send_cap(req_ep, tcp::OP_READ | ((n as u64) << 32), buf.cap_slot());
     recv(rep_ep)
 }
 
@@ -1393,10 +1395,7 @@ pub fn tcp_connected(req_ep: u64, rep_ep: u64) -> bool {
 }
 
 /// Client: close the TCP terminal.
-pub fn tcp_close(req_ep: u64, rep_ep: u64) {
-    send(req_ep, tcp::OP_CLOSE);
-    let _ = recv(rep_ep);
-}
+pub fn tcp_close(req_ep: u64, rep_ep: u64) { send(req_ep, tcp::OP_CLOSE); let _ = recv(rep_ep); }
 
 pub mod fs {
     /// Control-page offset where the client writes the NUL-terminated path.
