@@ -427,6 +427,28 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
         // by memfds directly. Return a benign token (slot 0) so callers using the
         // untyped->region path (init's framebuffer) proceed; REGION_CREATE ignores it.
         S::UNTYPED_CREATE => 0,
+        // PLATFORM_DEVICE(slot)/DEVICE_MAP: base-linux fakes ONE virtio-mmio block
+        // device (slot 2) so the REAL bootinit_rs's find_dev(2) succeeds and it
+        // bootstraps the block driver from the archive. The device page carries the
+        // virtio magic + DeviceID=2; the actual block driver (hostblk) is host-file
+        // backed and never reads this page.
+        S::PLATFORM_DEVICE => {
+            if a == 2 { 2 } else { u64::MAX }
+        }
+        S::DEVICE_MAP => {
+            if a != 2 { return u64::MAX; }
+            // One zeroed page we can write the virtio header into; return its VA.
+            static mut MMIO: [u8; 4096] = [0u8; 4096];
+            let base = (&raw mut MMIO) as u64;
+            // SAFETY: single static, written once; layout: [Magic 0..4][Ver 4][DevID 8].
+            unsafe {
+                let p = base as *mut u32;
+                core::ptr::write_volatile(p, 0x7472_6976);        // MagicValue
+                core::ptr::write_volatile(p.add(1), 2);           // Version = 2 (modern)
+                core::ptr::write_volatile(p.add(2), 2);           // DeviceID = 2 (block)
+            }
+            base
+        }
         S::REGION_CREATE => {
             // A SharedRegion is backed by a memfd so it can be passed to a child and
             // re-mapped there (anonymous mmap cannot cross processes). `a` = pages.
@@ -1133,9 +1155,11 @@ pub fn mono_ns() -> u64 {
 /// Open a host file by NUL-terminated path; `write` selects O_RDWR vs O_RDONLY.
 /// Returns the fd, or None.
 pub fn host_open(path: &[u8], write: bool) -> Option<u64> {
-    // O_RDONLY=0, O_RDWR=2; O_CLOEXEC=0x80000 so it never leaks across spawn.
-    let flags: u64 = if write { 2 } else { 0 } | 0x80000;
-    let r = unsafe { sc6(SYS_OPENAT, u64::MAX /*AT_FDCWD*/, path.as_ptr() as u64, flags, 0, 0, 0) };
+    // O_RDONLY=0, O_RDWR=2; O_CREAT=0o100 (=64) so a sink path that does not exist
+    // yet is created; O_CLOEXEC=0x80000 so it never leaks across spawn. mode=0o644.
+    let flags: u64 = if write { 2 | 0o100 } else { 0 } | 0x80000;
+    let mode: u64 = if write { 0o644 } else { 0 };
+    let r = unsafe { sc6(SYS_OPENAT, u64::MAX /*AT_FDCWD*/, path.as_ptr() as u64, flags, mode, 0, 0) };
     if r < 0 { None } else { Some(r as u64) }
 }
 
