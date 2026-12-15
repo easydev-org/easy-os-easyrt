@@ -191,9 +191,10 @@ pub struct KvmVcpu {
     pub run: *mut u8,     // mmap'd kvm_run
     pub run_size: usize,
     pub memslot_done: bool,
+    pub started: bool,
     // Shadow VMCS: the small fixed set of fields the VMM programs. We keep a
     // dense lookup because the VMCS field encodings are sparse.
-    pub vmcs: [(u32, u64); 64],
+    pub vmcs: [(u32, u64); 192],
     pub nvmcs: usize,
     // Last exit info the VMM can read back via VCPU_EXITINFO.
     pub exit_reason: u64,
@@ -204,7 +205,7 @@ impl KvmVcpu {
     pub const fn empty() -> Self {
         KvmVcpu {
             used: false, vm_fd: -1, vcpu_fd: -1, run: core::ptr::null_mut(), run_size: 0,
-            memslot_done: false, vmcs: [(0, 0); 64], nvmcs: 0,
+            memslot_done: false, started: false, vmcs: [(0, 0); 192], nvmcs: 0,
             exit_reason: 0, exit_qual: 0,
         }
     }
@@ -366,7 +367,19 @@ pub fn setgpr(slot: u64, idx: u64, val: u64) -> u64 {
 // = anything allowed), high32 = must-1 (all 1s = nothing forced) would over-permit;
 // instead return 0 so ctl() yields 0 (KVM ignores these fields anyway under our
 // flattening). We refine per-MSR only if a guest needs it.
-pub fn capmsr(_slot: u64, _msr: u32) -> u64 { 0 }
+pub fn capmsr(_slot: u64, msr: u32) -> u64 {
+    // The VMM reads VMX capability MSRs to pick valid control/CR fields. KVM does not enforce VMX
+    // controls, so we present "everything the VMM wants is allowed":
+    //  * CR0/CR4 FIXED0 (0x486/0x488): 0    -> nothing forced on.
+    //  * CR0/CR4 FIXED1 (0x487/0x489): all ones -> nothing forced off; `(desired|fixed0)&fixed1`
+    //    then returns `desired` unchanged. (The VMM uses the full u64 here, not a 32/32 split.)
+    //  * Control MSRs (0x48D/0x48E/0x48B/0x48F/0x490 ...): the VMM's `ctl()` is
+    //    `(desired | low32) & high32`; returning high32=all-ones preserves `desired`.
+    match msr {
+        0x486 | 0x488 => 0,                        // FIXED0: nothing forced
+        _ => 0xFFFF_FFFF_FFFF_FFFFu64,             // FIXED1 = all ones; control high32 = all ones
+    }
+}
 
 // Generic host MSR: read (write=0) via KVM vCPU where possible, else 0.
 pub fn msr(_write: u64, _msr: u32, _val: u64) -> u64 { 0 }
@@ -493,7 +506,10 @@ fn apply_shadow_sregs(v: &KvmVcpu, s: &mut KvmSregs) {
     if has(VMCS_GUEST_IDTR_BASE) { s.idt.base = g(VMCS_GUEST_IDTR_BASE); s.idt.limit = g(VMCS_GUEST_IDTR_LIMIT) as u16; }
     if has(VMCS_GUEST_CR0) { s.cr0 = g(VMCS_GUEST_CR0); }
     if has(VMCS_GUEST_CR3) { s.cr3 = g(VMCS_GUEST_CR3); }
-    if has(VMCS_GUEST_CR4) { s.cr4 = g(VMCS_GUEST_CR4); }
+    // Strip CR4.VMXE (bit 13): the VMM sets it because on the microkernel it IS the hypervisor,
+    // but a flattened (non-nested) KVM guest must not have VMXE set — KVM rejects it. Also clear
+    // any VMX-only leftover. Everything else the VMM programmed is honoured.
+    if has(VMCS_GUEST_CR4) { s.cr4 = g(VMCS_GUEST_CR4) & !(1u64 << 13); }
     if has(VMCS_GUEST_EFER) { s.efer = g(VMCS_GUEST_EFER); }
 }
 
@@ -513,23 +529,47 @@ fn save_gprs_back(v: &mut KvmVcpu, r: &KvmRegs) {
 
 /// `VCPU_RUN`: register guest RAM, push the shadow VMCS guest state into KVM, run one
 /// entry, translate the KVM exit into the VMX basic-exit-reason the VMM expects.
+pub fn kdbg_pub(tag: u32, a: u64, b: u64) { kdbg(tag,a,b) }
+fn kdbg(tag: u32, a: u64, b: u64) {
+    // tiny "K<tag> a b\n" to stderr(fd 2) so it never mixes with guest serial.
+    let mut buf = [0u8; 48];
+    let mut n = 0usize;
+    let put = |buf: &mut [u8;48], n: &mut usize, c: u8| { if *n < 47 { buf[*n]=c; *n+=1; } };
+    put(&mut buf,&mut n,b'K'); 
+    for sh in [28u32,24,20,16,12,8,4,0] { let d=((tag>>sh)&0xf) as u8; put(&mut buf,&mut n, if d<10 {b'0'+d} else {b'a'+d-10}); }
+    put(&mut buf,&mut n,b' ');
+    let mut digits=[0u8;20]; let mut k=0; let mut v=a; if v==0 {digits[0]=b'0';k=1;} else { while v>0 {digits[k]=b'0'+(v%10) as u8; v/=10; k+=1;} }
+    while k>0 {k-=1; put(&mut buf,&mut n,digits[k]);}
+    put(&mut buf,&mut n,b' ');
+    let mut k=0; let mut v=b; if v==0 {digits[0]=b'0';k=1;} else { while v>0 {digits[k]=b'0'+(v%10) as u8; v/=10; k+=1;} }
+    while k>0 {k-=1; put(&mut buf,&mut n,digits[k]);}
+    put(&mut buf,&mut n,b'\n');
+    unsafe { sys6(1, 2, buf.as_ptr() as u64, n as u64, 0,0,0); }
+}
+
 pub fn run(slot: u64) -> u64 {
     unsafe {
         let v = match VCPUS.get_mut(slot as usize) { Some(v) if v.used => v, _ => return u64::MAX };
         register_memslot(v);
+        kdbg(40,0,0);
         // Push guest architectural state onto KVM. Start from KVM's OWN valid default
         // sregs (so TR/LDT/APIC base and other must-be-valid fields are sane) and
         // override only what the VMM programmed into the shadow VMCS. This avoids
         // KVM_EXIT_FAIL_ENTRY from an incomplete hand-built segment/TR state.
-        {
+        // Apply the VMM-programmed initial guest state ONLY on the first entry. After that KVM keeps
+        // the guest's live architectural state across exits; re-applying the shadow VMCS every entry
+        // would reset RIP/CR0 to their initial values and the guest would restart (re-run mov cr0 ->
+        // triple fault). The VMM's per-exit GPR writes still go through KVM_GET/SET_REGS separately.
+        if !v.started {
             let mut s = unsafe { core::mem::zeroed::<KvmSregs>() };
             if ioctl(v.vcpu_fd as u64, KVM_GET_SREGS, &mut s as *mut _ as u64) < 0 { return u64::MAX; }
             apply_shadow_sregs(v, &mut s);
             if ioctl(v.vcpu_fd as u64, KVM_SET_SREGS, &mut s as *mut _ as u64) < 0 { return u64::MAX; }
-        }
-        if let Some(regs) = load_guest_regs(v) {
-            let mut r = regs;
-            if ioctl(v.vcpu_fd as u64, KVM_SET_REGS, &mut r as *mut _ as u64) < 0 { return u64::MAX; }
+            if let Some(regs) = load_guest_regs(v) {
+                let mut r = regs;
+                if ioctl(v.vcpu_fd as u64, KVM_SET_REGS, &mut r as *mut _ as u64) < 0 { return u64::MAX; }
+            }
+            v.started = true;
         }
         // Interrupt-injection: if the VMM left an injection in VMCS 0x4016, ask KVM to
         // open an interrupt window; we deliver via KVM_IRQ_LINE below when it opens.

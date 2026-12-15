@@ -482,8 +482,8 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
         S::REGION_FRAME => 0, // no physical addresses in base-linux (no DMA)
 
         // ---- KVM-backed VCPU mechanism (flattens the easyos VMX/VCPU ABI onto /dev/kvm) ----
-        S::VCPU_CREATE => crate::linux_kvm::create(),
-        S::VCPU_VMWRITE => crate::linux_kvm::vmwrite(a, b as u32, c),
+        S::VCPU_CREATE => { let r = crate::linux_kvm::create(); crate::linux_kvm::kdbg_pub(0x51, r, 0); r }
+        S::VCPU_VMWRITE => { { static mut W: u32 = 0; unsafe { W+=1; if W<=6 { crate::linux_kvm::kdbg_pub(0x50, a, b); } } } crate::linux_kvm::vmwrite(a, b as u32, c) }
         S::VCPU_VMREAD => crate::linux_kvm::vmread(a, b as u32),
         S::VCPU_RUN => crate::linux_kvm::run(a),
         S::VCPU_EXITINFO => crate::linux_kvm::exitinfo(a, b),
