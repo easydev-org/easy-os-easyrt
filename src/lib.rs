@@ -105,33 +105,19 @@ pub mod sys {
     /// TWO WORLDS, ONE ABI: on the easyos microkernel this executes `int 0x80`;
     /// on the `x86_64-unknown-linux-gnu` base-linux target it decodes the SAME
     /// syscall number and drives the real Linux kernel (see `crate::linux`).
+    /// Raw syscall with up to 4 arguments. Dispatches to the per-architecture
+    /// bare-metal backend (x86_64 `int 0x80` / aarch64 `svc` / riscv64 `ecall`).
     #[cfg(not(target_os = "linux"))]
     #[inline]
     pub unsafe fn raw4(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
-        let r: u64;
-        core::arch::asm!(
-            "int $0x80",
-            inlateout("rax") n => r,
-            in("rdi") a, in("rsi") b, in("rdx") c, in("r10") d,
-            lateout("rcx") _, lateout("r11") _,
-            options(nostack),
-        );
-        r
+        crate::baremetal::raw4(n, a, b, c, d)
     }
 
     /// Raw syscall with up to 3 arguments. The single unsafe primitive.
     #[cfg(not(target_os = "linux"))]
     #[inline]
     pub unsafe fn raw3(n: u64, a: u64, b: u64, c: u64) -> u64 {
-        let r: u64;
-        core::arch::asm!(
-            "int $0x80",
-            inlateout("rax") n => r,
-            in("rdi") a, in("rsi") b, in("rdx") c,
-            lateout("rcx") _, lateout("r11") _,
-            options(nostack),
-        );
-        r
+        crate::baremetal::raw3(n, a, b, c)
     }
 
     /// base-linux: same numbers, dispatched to real Linux mechanisms.
@@ -146,6 +132,10 @@ pub mod sys {
         crate::linux::dispatch(n, a, b, c, 0)
     }
 }
+
+/// Bare-metal syscall entry per CPU architecture (the only arch-specific code).
+#[cfg(not(target_os = "linux"))]
+pub mod baremetal;
 
 pub use sys as nr;
 
