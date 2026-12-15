@@ -380,17 +380,22 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
         // and is signalable). TASK_STATE -> 1 (alive) / 3 (dead). This is what a
         // session server's reap_dead() uses to drop dead clients — without it every
         // freshly opened session is wrongly reaped before it is ever served.
-        S::TASK_ALIVE => if sc1(SYS_KILL, a) == 0 { 1 } else { 0 },
+        S::TASK_ALIVE => unsafe { if child_alive(a as i64) { 1 } else { 0 } },
         // raw state: alive=>1 (runnable), not alive=>3 (dead). (Faulted=4 needs a
         // kernel fault channel base-linux lacks; resilience stays microkernel-only.)
-        S::TASK_STATE => if sc1(SYS_KILL, a) == 0 { 1 } else { 3 },
-        S::TASK_KILL => { let _ = sc1(SYS_KILL, a); 1 }
+        S::TASK_STATE => unsafe {
+            if child_alive(a as i64) { 1 }
+            else { if sup_is_supervised(a as i64) { 4 } else { 3 } }
+        },
+        S::TASK_KILL => { unsafe { sup_clear(a as i64); let _ = sc6(SYS_KILL, a, 9 /*SIGKILL*/, 0, 0, 0, 0); } 1 }
 
         // ---- objects ----
         S::OBJ_CREATE => match a {
             0 => {
                 let mut sv = [0i32; 2];
-                if sc6(SYS_SOCKETPAIR, AF_UNIX, SOCK_SEQPACKET, 0, sv.as_mut_ptr() as u64, 0, 0) != 0 {
+                // CLOEXEC: children must NOT inherit endpoint ends by fork; only the
+                // explicitly granted fd (dup2 in child_hold clears CLOEXEC) survives.
+                if sc6(SYS_SOCKETPAIR, AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv.as_mut_ptr() as u64, 0, 0) != 0 {
                     return u64::MAX;
                 }
                 match obj_alloc(K_ENDPOINT, sv[0] as u64, sv[1] as u64) {
@@ -707,6 +712,7 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
         S::NOTIFY | S::NOTIFY_TRY => {
             let o = match obj_get(a) { Some(o) => o, None => return u64::MAX };
             if o.kind != K_NOTIF { return u64::MAX; }
+            unsafe { if sup_pending_fault() { return 1; } }
             let v = [1u64];
             write_fd(o.a, v.as_ptr() as *const u8, 8); 0
         }
@@ -719,6 +725,7 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
         }
         S::IRQ_BIND => 0, // no real IRQs in base-linux (host services arrive in A3)
 
+        S::SET_SUPERVISOR => { unsafe { sup_add(a as i64, b); } 0 }
         _ => u64::MAX, // unsupported in base-linux: explicit, never silent
     }
 }
@@ -1039,6 +1046,77 @@ pub fn release_child(pid: u64) -> bool {
 /// both sides hold a cap to the same bidirectional object.
 static mut EP_GRANT_N: [u64; MAX_OBJ] = [0; MAX_OBJ];
 
+// ---- fault supervision (base-linux emulation of a microkernel fault channel) ----
+// SUP_PID[i] = a supervised child pid; SUP_NOTIF[i] = the notification slot its death
+// signals; SUP_SEEN[i] = whether its death has been observed/drained. pid 0 = free.
+const MAX_SUP: usize = 64;
+static mut SUP_PID: [i64; MAX_SUP] = [0; MAX_SUP];
+static mut SUP_NOTIF: [u64; MAX_SUP] = [0; MAX_SUP];
+static mut SUP_DRAINED: [bool; MAX_SUP] = [false; MAX_SUP];
+
+// Children reaped early by task_alive/task_state (waitpid WNOHANG) so a later
+// wait_child(pid) still returns the real exit code: REAPED_PID[i]/REAPED_CODE[i].
+const MAX_REAPED: usize = 128;
+static mut REAPED_PID: [i64; MAX_REAPED] = [0; MAX_REAPED];
+static mut REAPED_CODE: [i64; MAX_REAPED] = [0; MAX_REAPED];
+unsafe fn reap_cache_put(pid: i64, code: i64) {
+    let mut i = 0usize;
+    while i < MAX_REAPED { if REAPED_PID[i] == pid { REAPED_CODE[i] = code; return; } i += 1; }
+    let mut j = 0usize;
+    while j < MAX_REAPED { if REAPED_PID[j] == 0 { REAPED_PID[j] = pid; REAPED_CODE[j] = code; return; } j += 1; }
+}
+unsafe fn reap_cache_get(pid: i64) -> Option<i64> {
+    let mut i = 0usize;
+    while i < MAX_REAPED { if REAPED_PID[i] == pid { return Some(REAPED_CODE[i]); } i += 1; }
+    None
+}
+/// true if `pid` is a live (running) child. Uses waitpid(WNOHANG) to catch zombies:
+/// an exited-but-unreaped child is NOT alive, and we cache its code for wait_child.
+unsafe fn child_alive(pid: i64) -> bool {
+    if pid <= 0 { return false; }
+    if reap_cache_get(pid).is_some() { return false; }
+    let mut status: i32 = 0;
+    let r = sc6(SYS_WAIT4, pid as u64, status_ptr(&mut status), 1 /*WNOHANG*/, 0, 0, 0);
+    if r == pid {
+        // exited: cache exit code (bits 8..15) for a later wait_child.
+        reap_cache_put(pid, ((status >> 8) & 0xff) as i64);
+        return false;
+    }
+    if r == 0 { return true; } // still running
+    // r<0: not our child / already reaped -> atomic fallback via kill(pid,0).
+    sc1(SYS_KILL, pid as u64) == 0
+}
+
+unsafe fn sup_add(pid: i64, notif: u64) {
+    let mut i = 0usize;
+    while i < MAX_SUP {
+        if SUP_PID[i] == pid { SUP_NOTIF[i] = notif; SUP_DRAINED[i] = false; return; }
+        if SUP_PID[i] == 0 { SUP_PID[i] = pid; SUP_NOTIF[i] = notif; SUP_DRAINED[i] = false; return; }
+        i += 1;
+    }
+}
+unsafe fn sup_is_supervised(pid: i64) -> bool {
+    let mut i = 0usize;
+    while i < MAX_SUP { if SUP_PID[i] == pid && pid != 0 { return true; } i += 1; }
+    false
+}
+unsafe fn sup_clear(pid: i64) {
+    let mut i = 0usize;
+    while i < MAX_SUP { if SUP_PID[i] == pid { SUP_PID[i] = 0; SUP_NOTIF[i] = 0; SUP_DRAINED[i] = false; } i += 1; }
+}
+// Any supervised child that has died but whose fault notif has not been drained?
+unsafe fn sup_pending_fault() -> bool {
+    let mut i = 0usize;
+    while i < MAX_SUP {
+        let pid = SUP_PID[i];
+        if pid != 0 && !SUP_DRAINED[i] {
+            if sc1(SYS_KILL, pid as u64) != 0 { SUP_DRAINED[i] = true; return true; }
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Grant `src_slot` to held child `pid`, tagged with name-hash `hash` (0 = unnamed).
 /// Sends the object's fd via SCM_RIGHTS. The child assigns the slot (global counter)
 /// and records (tag, hash, slot) in its own table, so no slot coordination is needed.
@@ -1094,6 +1172,7 @@ pub fn fork() -> Option<isize> {
 
 /// Wait for child `pid`; returns its exit code (0..255), or -1 on error.
 pub fn wait_child(pid: isize) -> i64 {
+    if let Some(c) = unsafe { reap_cache_get(pid as i64) } { return c; }
     let mut status: i32 = 0;
     let r = unsafe { sc6(SYS_WAIT4, pid as u64, status_ptr(&mut status), 0, 0, 0, 0) };
     if r < 0 { return -1; }
@@ -1369,6 +1448,31 @@ pub fn host_recv(fd: u64, buf: &mut [u8]) -> usize {
     if r <= 0 { 0 } else { r as usize }
 }
 pub fn host_close(fd: u64) { unsafe { sc1(SYS_CLOSE, fd); } }
+
+/// Drop this process's local endpoint fds for `slot` (object table) and free the
+/// slot. Children that received the fd via SCM_RIGHTS keep their own copies, so the
+/// channel survives only among the grantees — matching microkernel cap transfer.
+/// Returns true if the slot held an endpoint.
+pub fn relinquish(slot: usize) -> bool {
+    unsafe {
+        if slot >= MAX_OBJ || OBJ[slot].kind == K_FREE { return false; }
+        let is_ep = OBJ[slot].kind == K_ENDPOINT;
+        if is_ep {
+            if OBJ[slot].a != 0 { sc1(SYS_CLOSE, OBJ[slot].a); }
+            if OBJ[slot].len != 0 && OBJ[slot].len != OBJ[slot].a { sc1(SYS_CLOSE, OBJ[slot].len); }
+        }
+        // Remove any name-table entries pointing at this slot.
+        let mut i = 0usize;
+        while i < NNAMES {
+            if NAMES[i].slot == slot as u64 {
+                NAMES[i] = NAMES[NNAMES - 1];
+                NNAMES -= 1;
+            } else { i += 1; }
+        }
+        OBJ[slot] = Obj { kind: K_FREE, a: 0, len: 0 };
+        true
+    }
+}
 
 
 // ---- Freestanding mem/panic symbols (no libc, no compiler_builtins mem) ------
