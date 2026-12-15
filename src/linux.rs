@@ -41,7 +41,7 @@ mod sysnr {
     pub const SYS_POLL: u64 = 7; pub const SYS_LSEEK: u64 = 8; pub const SYS_SOCKET: u64 = 41;
     pub const SYS_CONNECT: u64 = 42; pub const SYS_BIND: u64 = 49; pub const SYS_LISTEN: u64 = 50;
     pub const SYS_ACCEPT: u64 = 43; pub const SYS_SENDTO: u64 = 44; pub const SYS_RECVFROM: u64 = 45;
-    pub const SYS_GETPID: u64 = 39;
+    pub const SYS_GETPID: u64 = 39; pub const SYS_CLONE: u64 = 56;
     pub const SYS_MEMFD_CREATE: u64 = 319;
     pub const SYS_CLOCK_GETTIME: u64 = 228;
     pub const SYS_AT_EMPTY_PATH: u64 = 0x1000;
@@ -60,7 +60,7 @@ mod sysnr {
     pub const SYS_POLL: u64 = 73; pub const SYS_LSEEK: u64 = 62; pub const SYS_SOCKET: u64 = 198;
     pub const SYS_CONNECT: u64 = 203; pub const SYS_BIND: u64 = 200; pub const SYS_LISTEN: u64 = 201;
     pub const SYS_ACCEPT: u64 = 202; pub const SYS_SENDTO: u64 = 206; pub const SYS_RECVFROM: u64 = 207;
-    pub const SYS_GETPID: u64 = 172;
+    pub const SYS_GETPID: u64 = 172; pub const SYS_CLONE: u64 = 220;
     pub const SYS_MEMFD_CREATE: u64 = 279;
     pub const SYS_CLOCK_GETTIME: u64 = 113;
     pub const SYS_AT_EMPTY_PATH: u64 = 0x1000;
@@ -111,6 +111,20 @@ unsafe fn sc6(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i64 {
 unsafe fn sc3(n: u64, a: u64, b: u64, c: u64) -> i64 { sc6(n, a, b, c, 0, 0, 0) }
 #[inline]
 unsafe fn sc1(n: u64, a: u64) -> i64 { sc6(n, a, 0, 0, 0, 0, 0) }
+
+/// fork(): x86_64 has fork(2); arm64 does NOT — use clone(SIGCHLD, 0, NULL, NULL, 0).
+/// Returns <0 err, 0 child, >0 parent-pid.
+unsafe fn arch_fork() -> i64 {
+    #[cfg(target_arch = "x86_64")]
+    { sc1(SYS_FORK, 0) }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // arm64 clone: x0=flags(SIGCHLD=17), x1=stack(0), x2=parent_tid(0),
+        // x3=child_tid(0), x4=tls(0)
+        const SIGCHLD: u64 = 17;
+        sc6(SYS_CLONE, SIGCHLD, 0, 0, 0, 0, 0)
+    }
+}
 
 unsafe fn write_fd(fd: u64, buf: *const u8, len: u64) -> i64 { sc3(SYS_WRITE, fd, buf as u64, len) }
 unsafe fn read_fd(fd: u64, buf: *mut u8, len: u64) -> i64 { sc3(SYS_READ, fd, buf as u64, len) }
@@ -885,7 +899,7 @@ pub fn spawn_suspended(image: &[u8]) -> Option<u64> {
         if sc6(SYS_SOCKETPAIR, AF_UNIX, SOCK_SEQPACKET, 0, sv.as_mut_ptr() as u64, 0, 0) != 0 {
             sc1(SYS_CLOSE, mfd); return None;
         }
-        let pid = sc1(SYS_FORK, 0);
+        let pid = arch_fork();
         if pid < 0 { sc1(SYS_CLOSE, mfd); sc1(SYS_CLOSE, sv[0] as u64); sc1(SYS_CLOSE, sv[1] as u64); return None; }
         if pid == 0 {
             // child
@@ -963,7 +977,7 @@ pub fn grant_unnamed(pid: u64, src_slot: usize) -> bool {
 /// child that runs the SAME image (a microkernel task is a separate ELF loaded
 /// into a fresh vspace; here the analogue is fork + an in-image role dispatch).
 pub fn fork() -> Option<isize> {
-    let r = unsafe { sc1(SYS_FORK, 0) };
+    let r = unsafe { arch_fork() };
     if r < 0 { None } else { Some(r as isize) }
 }
 
