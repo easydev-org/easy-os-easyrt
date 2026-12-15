@@ -173,8 +173,22 @@ pub mod linux_kvm;
 /// Panic handler for no_std user programs: log and exit non-zero (a faulting
 /// server must not take the system down; the kernel kills only this task).
 #[panic_handler]
-fn panic(_info: &core::panic::PanicInfo) -> ! {
-    unsafe { sys::raw3(sys::LOG, 0xDEAD_0000, 0, 0) };
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    fn put(c: u8) { unsafe { sys::raw3(sys::CONSOLE_PUT, c as u64, 0, 0) }; }
+    fn hex(v: u64) { if v == 0 { put(b'0'); return; } let mut t = [0u8; 16]; let mut k = 0;
+        let mut x = v; while x > 0 { let d = (x & 0xf) as u8; t[k] = if d < 10 { b'0'+d } else { b'a'+d-10 }; x >>= 4; k += 1; }
+        while k > 0 { k -= 1; put(t[k]); } }
+    for &b in b"\nPANIC " { put(b); }
+    if let Some(loc) = info.location() {
+        // print the file path (just the basename to keep it short) then line:col
+        let f = loc.file().as_bytes();
+        // find last '/' to get basename
+        let mut base = 0usize; let mut i = 0usize;
+        while i < f.len() { if f[i] == b'/' { base = i + 1; } i += 1; }
+        for &c in &f[base..] { put(c); }
+        put(b':'); hex(loc.line() as u64); put(b':'); hex(loc.column() as u64);
+    } else { put(b'?'); }
+    put(b'\n');
     unsafe { sys::raw3(sys::EXIT, 1, 0, 0) };
     loop {}
 }

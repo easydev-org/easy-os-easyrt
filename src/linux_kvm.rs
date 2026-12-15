@@ -60,6 +60,7 @@ const KVM_GET_VCPU_MMAP_SIZE: u64   = ioc(0, 0x04, 0);
 const KVM_SET_USER_MEMORY_REGION: u64 = ioc(1, 0x46, 32); // _IOW
 const KVM_CREATE_VCPU: u64          = ioc(0, 0x41, 0);
 const KVM_CREATE_IRQCHIP: u64       = ioc(0, 0x60, 0);
+const KVM_CREATE_PIT2: u64          = ioc(1, 0x77, 64);   // struct kvm_pit_config { __u32 flags; __u32 pad[15]; } = 64 bytes
 const KVM_GET_REGS: u64             = ioc(2, 0x81, 144);  // _IOR (18 u64)
 const KVM_SET_REGS: u64             = ioc(1, 0x82, 144);  // _IOW
 const KVM_GET_SREGS: u64            = ioc(2, 0x83, 312);  // _IOR (13*? -> see struct)
@@ -257,6 +258,16 @@ pub type PioInFn = fn(port: u16, size: u8) -> u64;
 pub static mut PIO_IN: Option<PioInFn> = None;
 pub fn set_pio_in(f: PioInFn) { unsafe { PIO_IN = Some(f); } }
 
+/// Optional MMIO hook: the embedder registers a device model for guest-physical MMIO the KVM
+/// backend must service itself (virtio-mmio). KVM fully parses the faulting instruction and has
+/// already advanced RIP, so unlike the microkernel path we do NOT decode the MOV here: we get the
+/// resolved GPA, width, direction and data straight from `kvm_run.mmio`. For a read the hook's
+/// return value is written back into `kvm_run.mmio.data` before re-entering the guest.
+///   fn(gpa, len, is_write, write_val) -> read_val
+pub type MmioFn = fn(gpa: u64, len: u8, is_write: bool, val: u64) -> u64;
+pub static mut MMIO_HOOK: Option<MmioFn> = None;
+pub fn set_mmio_hook(f: MmioFn) { unsafe { MMIO_HOOK = Some(f); } }
+
 pub fn set_cpuid_policy(f: CpuidPolicyFn) { unsafe { CPUID_POLICY = Some(f); } }
 
 /// Install the VMM's CPUID policy onto a freshly-created vCPU: fetch KVM's supported CPUID,
@@ -294,7 +305,13 @@ pub fn create() -> u64 {
         if kvm < 0 { return u64::MAX; }
         let vm = ioctl(kvm as u64, KVM_CREATE_VM, 0);
         if vm < 0 { return u64::MAX; }
-        let _ = ioctl(vm as u64, KVM_CREATE_IRQCHIP, 0); // in-kernel PIC/IOAPIC/PIT (kvm-path parity)
+        let rc_irq = ioctl(vm as u64, KVM_CREATE_IRQCHIP, 0); // in-kernel PIC/IOAPIC
+        // KVM_CREATE_PIT2: in-kernel 8254 PIT (KVM_PIT_SPEAKER_DUMMY=0 -> plain). The kernel needs
+        // the PIT to calibrate before switching to the LAPIC timer; without a ticking timer IRQ it
+        // panics "IO-APIC + timer doesn't work".
+        let mut pitc = [0u32; 16]; // flags=0, pad
+        let rc_pit = ioctl(vm as u64, KVM_CREATE_PIT2, pitc.as_mut_ptr() as u64);
+        kdbg(0xEF, (rc_irq as u64) & 0xffff, (rc_pit as u64) & 0xffff);
         let vcpu = ioctl(vm as u64, KVM_CREATE_VCPU, 0);
         if vcpu < 0 { return u64::MAX; }
         let sz = ioctl(kvm as u64, KVM_GET_VCPU_MMAP_SIZE, 0);
@@ -315,7 +332,29 @@ pub fn create() -> u64 {
 pub fn vmwrite(slot: u64, field: u32, val: u64) -> u64 {
     unsafe {
         let v = match VCPUS.get_mut(slot as usize) { Some(v) if v.used => v, _ => return u64::MAX };
-        v.vmcs_set(field, val);
+        // Bridge the VMCS guest-state fields the VMM reads/writes for MMIO emulation to the REAL
+        // KVM vCPU state. On the microkernel the VMM owns the real VMCS; under flattened KVM the
+        // VMCS is only a shadow, so a naive shadow write would not move the guest's execution
+        // (e.g. advance_rip for an MMIO instruction would silently do nothing -> the guest re-runs
+        // the same MMIO MOV forever / the kernel's instruction stream stalls).
+        match field {
+            0x681E => { // GUEST_RIP
+                let mut r = core::mem::zeroed::<KvmRegs>();
+                if ioctl(v.vcpu_fd as u64, KVM_GET_REGS, &mut r as *mut _ as u64) >= 0 {
+                    r.rip = val;
+                    let _ = ioctl(v.vcpu_fd as u64, KVM_SET_REGS, &r as *const _ as u64);
+                }
+            }
+            0x6802 => { // GUEST_CR3
+                let mut sg = core::mem::zeroed::<KvmSregs>();
+                if ioctl(v.vcpu_fd as u64, KVM_GET_SREGS, &mut sg as *mut _ as u64) >= 0 {
+                    sg.cr3 = val;
+                    let _ = ioctl(v.vcpu_fd as u64, KVM_SET_SREGS, &sg as *const _ as u64);
+                }
+            }
+            _ => {}
+        }
+        v.vmcs_set(field, val); // also keep the shadow coherent for subsequent vmread
         0
     }
 }
@@ -323,6 +362,32 @@ pub fn vmwrite(slot: u64, field: u32, val: u64) -> u64 {
 pub fn vmread(slot: u64, field: u32) -> u64 {
     unsafe {
         let v = match VCPUS.get(slot as usize) { Some(v) if v.used => v, _ => return u64::MAX };
+        // Bridge the live guest-state fields to REAL KVM state (see vmwrite). RIP/CR3 are the
+        // faulting instruction pointer and page-table root the MMIO emulation needs; the shadow
+        // never tracks them after the first VM entry.
+        match field {
+            0x681E => { // GUEST_RIP
+                let mut r = core::mem::zeroed::<KvmRegs>();
+                if ioctl(v.vcpu_fd as u64, KVM_GET_REGS, &mut r as *mut _ as u64) >= 0 { return r.rip; }
+            }
+            0x6802 => { // GUEST_CR3
+                let mut sg = core::mem::zeroed::<KvmSregs>();
+                if ioctl(v.vcpu_fd as u64, KVM_GET_SREGS, &mut sg as *mut _ as u64) >= 0 { return sg.cr3; }
+            }
+            0x6800 => { // GUEST_CR0
+                let mut sg = core::mem::zeroed::<KvmSregs>();
+                if ioctl(v.vcpu_fd as u64, KVM_GET_SREGS, &mut sg as *mut _ as u64) >= 0 { return sg.cr0; }
+            }
+            0x6804 => { // GUEST_CR4
+                let mut sg = core::mem::zeroed::<KvmSregs>();
+                if ioctl(v.vcpu_fd as u64, KVM_GET_SREGS, &mut sg as *mut _ as u64) >= 0 { return sg.cr4; }
+            }
+            0x2806 => { // GUEST_EFER
+                let mut sg = core::mem::zeroed::<KvmSregs>();
+                if ioctl(v.vcpu_fd as u64, KVM_GET_SREGS, &mut sg as *mut _ as u64) >= 0 { return sg.efer; }
+            }
+            _ => {}
+        }
         v.vmcs_get(field).unwrap_or(0)
     }
 }
@@ -333,6 +398,21 @@ pub fn exitinfo(slot: u64, which: u64) -> u64 {
             Some(v) if v.used => if which == 0 { v.exit_qual } else { v.exit_reason },
             _ => u64::MAX,
         }
+    }
+}
+
+/// Assert (level=1) or deassert (level=0) an in-kernel irqchip line (GSI) for slot 0's VM. Used by
+/// the flat backend to deliver virtio-blk completion interrupts: on the microkernel the VMM injects
+/// via VM-entry interrupt-info (VMCS 0x4016), but under flattened KVM that is a shadow field -- the
+/// real delivery is KVM_IRQ_LINE into the KVM_CREATE_IRQCHIP IOAPIC.
+pub fn irq_line(slot: u64, gsi: u32, level: u32) -> u64 {
+    unsafe {
+        let v = match VCPUS.get(slot as usize) { Some(v) if v.used => v, _ => return u64::MAX };
+        // struct kvm_irq_level { union { __u32 irq; __s32 status; }; __u32 level; } = 8 bytes
+        let mut arg: [u32; 2] = [gsi, level];
+        let r = ioctl(v.vm_fd as u64, KVM_IRQ_LINE, arg.as_mut_ptr() as u64);
+        if r < 0 { return u64::MAX; }
+        0
     }
 }
 
@@ -726,24 +806,41 @@ pub fn run(slot: u64) -> u64 {
                               else { match unsafe { PIO_IN } { Some(f) => f(port, size), None => 0 } };
                     let mut i = 0usize;
                     while i < size as usize { *krun.add(data_off + i) = ((val >> (i * 8)) & 0xff) as u8; i += 1; }
+
                 }
                 30 // EXIT_IO
             }
             KVM_EXIT_HLT => 12,           // EXIT_HLT
             KVM_EXIT_SHUTDOWN => 2,       // EXIT_TRIPLE_FAULT -> Shutdown
             KVM_EXIT_MMIO => {
-                // MMIO: hand it to the VMM as an IO exit on the high "port" so its model
-                // can service virtio-mmio/IOAPIC/LAPIC. Encode the GPA in the qual.
+                // KVM has fully decoded the faulting MMIO instruction and advanced RIP. Service the
+                // device model directly here (the microkernel path instead re-decodes the MOV via
+                // `region_va + rip`, which faults for the kernel's high-half VA). For a read, place
+                // the result into kvm_run.mmio.data so KVM delivers it to the guest; for a write we
+                // already have the data. Then Yield so the run loop re-enters and the guest continues.
                 let u = krun.add(RUN_UNION);
                 let gpa = core::ptr::read_unaligned(u as *const u64);
-                let len = core::ptr::read_unaligned(u.add(16) as *const u32) as u64;
-                let is_write = *u.add(20);
-                v.exit_qual = ((gpa & 0xffff) << 16) | ((len - 1) & 7) | (is_write as u64);
-                // Present as an I/O exit (the run loop services mmio specially by GPA via
-                // its own path only for VMX EPT; here we signal EPT_VIOLATION instead so the
-                // VMM's mmio handler runs). We return EXIT_EPT_VIOLATION and stash the GPA.
+                let len = core::ptr::read_unaligned(u.add(16) as *const u32) as u8;
+                let is_write = *u.add(20) != 0;
+                let mut val: u64 = 0;
+                let mut i = 0usize;
+                while i < len as usize && i < 8 {
+                    let b = *u.add(8 + i) as u64;
+                    if is_write { val |= b << (i * 8); }
+                    i += 1;
+                }
+                if let Some(f) = unsafe { MMIO_HOOK } {
+                    let r = f(gpa, len, is_write, val);
+                    if !is_write {
+                        let mut i = 0usize;
+                        while i < len as usize && i < 8 {
+                            *u.add(8 + i) = ((r >> (i * 8)) & 0xff) as u8;
+                            i += 1;
+                        }
+                    }
+                }
                 v.exit_qual = gpa;
-                48 // EXIT_EPT_VIOLATION (VMM treats as Shutdown today; refined later)
+                1 // Yield: KVM re-enters with RIP already past the MMIO instruction
             }
             KVM_EXIT_IRQ_WINDOW_OPEN => 1, // EXIT_EXTERNAL_INT -> Yield
             KVM_EXIT_X86_WRMSR => {
@@ -759,6 +856,10 @@ pub fn run(slot: u64) -> u64 {
                     // KVM accepted it for real; the guest can continue past the wrmsr.
                     return 1; // Yield -> VMM Continue -> re-run (RIP already past wrmsr in KVM)
                 }
+                // KVM refused this MSR. Do NOT bounce it back to the VMM (it only does a shadow
+                // vmwrite, so re-running hits the same wrmsr forever = death loop). Log once and
+                // swallow it: skip the instruction by advancing RIP past the wrmsr and yield.
+                { static mut LOGGED: u64 = 0; unsafe { if LOGGED < 40 { LOGGED += 1; kdbg(0xE0, idx as u64, data); } } }
                 let mut r = core::mem::zeroed::<KvmRegs>();
                 let _ = ioctl(v.vcpu_fd as u64, KVM_GET_REGS, &mut r as *mut _ as u64);
                 r.rcx = idx as u64;
