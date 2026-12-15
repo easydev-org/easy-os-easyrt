@@ -423,7 +423,7 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
             // Decode the name from the hash? We only have the hash here (easyrt
             // passes it), so record by hash — endpoint_named uses the same hash.
             if held_find(b).is_some() {
-                let ok = grant_hash(b, a as usize, h);
+                let ok = grant_hash(b, a as usize, h, (c & 0xff) as u8);
                 return if ok { a } else { u64::MAX };
             }
             // local: record (kind, hash) -> slot
@@ -1014,17 +1014,31 @@ static mut EP_GRANT_N: [u64; MAX_OBJ] = [0; MAX_OBJ];
 /// Grant `src_slot` to held child `pid`, tagged with name-hash `hash` (0 = unnamed).
 /// Sends the object's fd via SCM_RIGHTS. The child assigns the slot (global counter)
 /// and records (tag, hash, slot) in its own table, so no slot coordination is needed.
-pub fn grant_hash(pid: u64, src_slot: usize, hash: u64) -> bool {
+pub fn grant_hash(pid: u64, src_slot: usize, hash: u64, rights: u8) -> bool {
     if let Some(hi) = held_find(pid) {
         unsafe {
             let o = match obj_get(src_slot as u64) { Some(o) => o, None => return false };
             let tag = match o.kind { K_ENDPOINT => 0, K_PAGE => 1, K_REGION => 3, K_NOTIF => 4, _ => 5 };
-            // For an endpoint granted to multiple parties, alternate the two ends so
-            // sender and receiver are on opposite sides of the pair.
+            // Endpoint = socketpair(o.a, o.len). Which end a party gets is decided by
+            // the RIGHT it holds, not by grant order — so one receiver + any number of
+            // senders all wire correctly:
+            //   RECV (server) -> o.a  (reads what senders write to the peer)
+            //   SEND (client) -> o.len (writes into o.a, where the server reads)
+            // rights==0 (inherit-all / unnamed) keeps the legacy alternating default.
             let fd = if o.kind == K_ENDPOINT && src_slot < MAX_OBJ {
-                let n = EP_GRANT_N[src_slot];
-                EP_GRANT_N[src_slot] = n + 1;
-                if n % 2 == 0 { o.a } else { o.len } // len holds the peer fd
+                const R_RECV: u8 = 1 << 4; // CAP_RECV
+                const R_SEND: u8 = 1 << 3; // CAP_SEND
+                let recv = rights & R_RECV != 0;
+                let send = rights & R_SEND != 0;
+                if recv && !send {
+                    o.a
+                } else if send && !recv {
+                    o.len
+                } else {
+                    let n = EP_GRANT_N[src_slot];
+                    EP_GRANT_N[src_slot] = n + 1;
+                    if n % 2 == 0 { o.a } else { o.len }
+                }
             } else {
                 o.a
             };
@@ -1036,7 +1050,7 @@ pub fn grant_hash(pid: u64, src_slot: usize, hash: u64) -> bool {
 
 /// Ungated self-grant used by CAP_COPY(src, target, rights).
 pub fn grant_unnamed(pid: u64, src_slot: usize) -> bool {
-    if held_find(pid).is_some() { grant_hash(pid, src_slot, 0) }
+    if held_find(pid).is_some() { grant_hash(pid, src_slot, 0, 0) }
     else { true } // local copy — the fd is already in our table
 }
 
@@ -1169,7 +1183,7 @@ pub fn spawn_image(image: &[u8]) -> Option<isize> {
                 if NAMES[i].slot == s as u64 { hash = NAMES[i].hash; break; }
                 i += 1;
             }
-            grant_hash(pid, s, hash);
+            grant_hash(pid, s, hash, 0);
         }
     }
     release_child(pid);
