@@ -495,6 +495,10 @@ const VMCS_GUEST_IDTR_LIMIT: u32 = 0x4812;
 // Override only the sregs fields the VMM programmed into the shadow VMCS. Fields the
 // VMM did not set keep KVM's valid defaults (TR/LDT/APIC base, etc.). A segment is
 // applied only if its selector/AR was written, so an unset one keeps KVM's default.
+fn has_lme(v: &KvmVcpu) -> bool {
+    v.vmcs_get(0x2806).map_or(false, |e| (e & (1u64 << 8)) != 0)
+}
+
 fn apply_shadow_sregs(v: &KvmVcpu, s: &mut KvmSregs) {
     let has = |f: u32| v.vmcs_get(f).is_some();
     let g = |f: u32| v.vmcs_get(f).unwrap_or(0);
@@ -521,7 +525,9 @@ fn apply_shadow_sregs(v: &KvmVcpu, s: &mut KvmSregs) {
     // setup_long_mode: `sregs.cr4 |= X86_CR4_PAE`). So strip VMXE and force PAE when LME is set.
     if has(VMCS_GUEST_CR4) {
         let mut cr4 = g(VMCS_GUEST_CR4) & !(1u64 << 13);
-        if has(VMCS_GUEST_EFER) && (g(VMCS_GUEST_EFER) & (1u64 << 8)) != 0 { cr4 |= 1u64 << 5; } // PAE
+        // PAE only with long mode (LME). CR4.PAE without CR0.PG is an illegal combination -> #GP.
+        let lme = has(VMCS_GUEST_EFER) && (g(VMCS_GUEST_EFER) & (1u64 << 8)) != 0;
+        if lme { cr4 |= 1u64 << 5; } else { cr4 &= !(1u64 << 5); }
         s.cr4 = cr4;
     }
     if has(VMCS_GUEST_EFER) { s.efer = g(VMCS_GUEST_EFER); }
@@ -632,7 +638,9 @@ pub fn run(slot: u64) -> u64 {
             // Enter exactly like the proven ehyp-kvm setup_long_mode: identity page tables at
             // 0x9000 (Firecracker layout) and CR3=0x9000, so the bzImage decompressor/startup_64
             // sees the same initial paging the working kvm path provides.
-            if let Some(cr3) = build_boot_pagetables() { s.cr3 = cr3; }
+            // Only the 64-bit bzImage path wants the Firecracker identity tables. 32-bit PVH enters
+            // with paging OFF (EFER.LME=0); forcing CR3/PAE there is wrong.
+            if has_lme(v) { if let Some(cr3) = build_boot_pagetables() { s.cr3 = cr3; } }
             if ioctl(v.vcpu_fd as u64, KVM_SET_SREGS, &mut s as *mut _ as u64) < 0 { return u64::MAX; }
             {
                 let mut cur = unsafe { core::mem::zeroed::<KvmRegs>() };
