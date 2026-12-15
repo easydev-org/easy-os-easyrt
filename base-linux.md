@@ -121,17 +121,17 @@ them. A Linux endpoint is a socketpair, so when one endpoint object is granted t
 two parties (provider + client) each gets a different end of the pair.
 
 * **A6 (fs)** `base_linux_fs.sh` (in easy-os-servers) — the **REAL minix filesystem
-  server runs natively over a HOST-FILE block device**. `hostblk_rs` speaks the
-  exact virtio_blk sector protocol (`blk-req`/`blk-rep` + the `blk-data` shared
-  page) but is backed by a minix image on the host; the unmodified `minixfs_rs`
-  mounts it and serves sessions. A real fs client opens a Genode-style session
-  (minting a reply endpoint + transferring its cap via SCM_RIGHTS) →
-  `BASE_LINUX_FS_PASS`. The host-file I/O (`host_open`/`pread`/`pwrite`/`size`)
-  and in-band capability transfer (`SEND_CAPS`/`CALLV` + `adopt` of received fds:
-  socket→endpoint, memfd→page; `CAP_FIND`) are in the `linux` backend.
-  *Known follow-up*: the file **read/write dataspace** buffer RPC (a second
-    capability transfer of the buffer page) is the next step; the block-device
-    mount and the session handshake are proven here.
+  server runs natively over a HOST-FILE block device**, end to end. `hostblk_rs`
+  speaks the exact virtio_blk sector protocol (`blk-req`/`blk-rep` + the `blk-data`
+  shared page) but is backed by a minix image on the host; the unmodified
+  `minixfs_rs` mounts it. A real fs client opens a Genode-style session, then
+  **WRITES `/nwrite.bin` (1000 bytes) and READS it back, verifying it byte-for-byte**
+  (0xb00f) → `BASE_LINUX_FS_PASS`; the disk image is independently fsck-clean and
+  the file content matches offline. The host-file I/O (`host_open`/`pread`/`pwrite`/
+  `size`), in-band capability transfer (`SEND_CAPS`/`CALLV` + `adopt` of received fds
+  by fstat kind: socket→endpoint, memfd→region; `CAP_FIND`), `TASK_ALIVE` via
+  `kill(pid,0)`, and `reply()` routing to the last multi-word session receive are all
+  in the `linux` backend.
 
 CI: the easy-os-servers `regress` workflow has a **base-linux** job that runs
 `base_linux_a4.sh`, `base_linux_boot.sh` AND `base_linux_fs.sh` on the standard
@@ -148,7 +148,7 @@ enforced caps, no remote address-space map. Documented, not hidden.
 
 * **A1–A6 (done)** in-process datapath, cross-process IPC, spawn a separate ELF,
   name-based caps, the REAL calcserver, the REAL init+manifest system, and the REAL
-  minixfs mounted over a host-file block device (+ real fs client session).
-* **Next**: the fs dataspace read/write buffer RPC; then net (netstack over host
-  sockets) and desktop (DRM/evdev); then a full product manifest that boots
-  fs + net + desktop natively.
+  minixfs over a host-file block device with a real client that WRITES and READS
+  BACK a file byte-for-byte.
+* **Next**: net (netstack over host sockets) and desktop (DRM/evdev); then a full
+  product manifest that boots fs + net + desktop natively.
