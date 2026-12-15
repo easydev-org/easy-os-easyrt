@@ -161,6 +161,26 @@ const RUN_UNION: usize = 32;
 //   x86_rdmsr: status(u32@0), data(u64@4), index(u32@12)
 //   x86_wrmsr: status(u32@0), data(u64@4), index(u32@12)
 
+const KVM_GET_SUPPORTED_CPUID: u64 = ioc(3, 0x05, 0); // _IOWR
+const KVM_SET_CPUID2: u64 = ioc(1, 0x90, 0);          // _IOW (variable len)
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KvmCpuidEntry2 {
+    function: u32, index: u32, flags: u32,
+    eax: u32, ebx: u32, ecx: u32, edx: u32,
+    padding: [u32; 3],
+}
+
+pub const MAX_CPUID_ENTRIES: usize = 256;
+
+#[repr(C)]
+struct KvmCpuid2 {
+    nent: u32,
+    padding: u32,
+    entries: [KvmCpuidEntry2; MAX_CPUID_ENTRIES],
+}
+
 pub const MAX_VCPU: usize = 8;
 
 #[derive(Clone, Copy)]
@@ -218,6 +238,35 @@ pub fn open_kvm() -> i32 {
     fd as i32
 }
 
+/// Optional CPUID-policy hook: the embedder (an easyos VMM) registers a function that maps a
+/// host CPUID result to what the guest must see (masking LA57/SMAP/SMEP/... — exactly the VMM's
+/// policy). linux_kvm cannot depend on the VMM crate, so the VMM installs this at startup. If
+/// unset, KVM's default (host) CPUID is used.
+pub type CpuidPolicyFn = fn(function: u32, index: u32, host: [u32; 4]) -> [u32; 4];
+pub static mut CPUID_POLICY: Option<CpuidPolicyFn> = None;
+
+pub fn set_cpuid_policy(f: CpuidPolicyFn) { unsafe { CPUID_POLICY = Some(f); } }
+
+/// Install the VMM's CPUID policy onto a freshly-created vCPU: fetch KVM's supported CPUID,
+/// run every entry through the policy, and KVM_SET_CPUID2 the result.
+fn install_cpuid_policy(vcpu_fd: i32) {
+    let policy = unsafe { CPUID_POLICY };
+    let mut buf = unsafe { core::mem::zeroed::<KvmCpuid2>() };
+    buf.nent = MAX_CPUID_ENTRIES as u32;
+    if unsafe { ioctl(0, KVM_GET_SUPPORTED_CPUID, &mut buf as *mut _ as u64) } < 0 { return; }
+    let n = buf.nent as usize;
+    if let Some(p) = policy {
+        let mut i = 0usize;
+        while i < n && i < MAX_CPUID_ENTRIES {
+            let e = &mut buf.entries[i];
+            let r = p(e.function, e.index, [e.eax, e.ebx, e.ecx, e.edx]);
+            e.eax = r[0]; e.ebx = r[1]; e.ecx = r[2]; e.edx = r[3];
+            i += 1;
+        }
+    }
+    let _ = unsafe { ioctl(vcpu_fd as u64, KVM_SET_CPUID2, &buf as *const _ as u64) };
+}
+
 /// `VCPU_CREATE`: make a KVM VM + one vCPU. Returns the slot index, or u64::MAX.
 pub fn create() -> u64 {
     unsafe {
@@ -241,6 +290,7 @@ pub fn create() -> u64 {
         VCPUS[slot].vcpu_fd = vcpu as i32;
         VCPUS[slot].run = run as *mut u8;
         VCPUS[slot].run_size = sz as usize;
+        install_cpuid_policy(vcpu as i32);
         slot as u64
     }
 }
