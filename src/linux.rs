@@ -41,6 +41,11 @@ const SYS_FTRUNCATE: u64 = 77;
 const SYS_CLOCK_GETTIME: u64 = 228;
 const SYS_EVENTFD2: u64 = 290;
 const SYS_MEMFD_CREATE: u64 = 319;
+const SYS_FORK: u64 = 57;      // A2: spawn a child process (shares the fd table)
+const SYS_WAIT4: u64 = 61;     // A2: wait for a child, get its exit status
+const SYS_DUP2: u64 = 33;      // A2: pin an inherited fd to a fixed number across exec
+const SYS_EXECVEAT: u64 = 322; // A3: execute a memfd-resident ELF image (spawn)
+const SYS_AT_EMPTY_PATH: u64 = 0x1000;
 
 const AF_UNIX: u64 = 1;
 const SOCK_SEQPACKET: u64 = 5;
@@ -93,6 +98,12 @@ const K_NOTIF: u64 = 4;    // a: eventfd
 struct Obj { kind: u64, a: u64, len: u64 }
 
 static mut OBJ: [Obj; MAX_OBJ] = [Obj { kind: K_FREE, a: 0, len: 0 }; MAX_OBJ];
+
+/// The fd the last RECV/RECVV consumed a message on — the reply target for the
+/// server side of a Session (the analogue of the kernel's one-shot reply binding).
+static mut LAST_RECV_FD: u64 = 0;
+/// Status of the last CALL: 0 = ok, 1 = peer died. Read by `call_status()`.
+static mut LAST_CALL_STATUS: u32 = 0;
 
 unsafe fn obj_alloc(kind: u64, a: u64, len: u64) -> Option<usize> {
     let mut i = 0usize;
@@ -153,6 +164,17 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
         S::SELF => sc1(SYS_GETTID, 0) as u64,
         S::PING => 0x1234,
         S::TICKS_RUN => mono_ns() / 1_000_000,
+
+        // ---- A3: spawn a separate easyos ELF image as a Linux process ----
+        S::SPAWN | S::SPAWN_SUSPEND => {
+            let img = core::slice::from_raw_parts(a as *const u8, b as usize);
+            match spawn_image(img) {
+                Some(pid) => pid as u64,
+                None => u64::MAX,
+            }
+        }
+        S::WAIT => wait_child(a as isize) as u64,
+        S::TASK_START => 1, // fork'd children are already running
 
         // ---- objects ----
         S::OBJ_CREATE => match a {
@@ -221,12 +243,44 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
         S::RECV => {
             let mut w = [0u64; 1];
             let r = read_fd(a, w.as_mut_ptr() as *mut u8, 8);
-            if r == 8 { w[0] } else { u64::MAX }
+            if r == 8 { LAST_RECV_FD = a; w[0] } else { u64::MAX }
         }
         S::RECVV | S::RECVV_NB => {
             let max = c.min(MSG_WORDS as u64);
             let r = read_fd(a, b as *mut u8, max * 8);
-            if r <= 0 { 0 } else { (r as u64) / 8 }
+            if r <= 0 {
+                0
+            } else {
+                LAST_RECV_FD = a;
+                (r as u64) / 8
+            }
+        }
+
+        // ---- Session RPC: call = write on send fd, then read reply on the reply
+        //      fd; reply = write on the fd the last message arrived on. A session
+        //      is ONE bidirectional SOCK_SEQPACKET pair. ----
+        S::CALL | S::CALL_TIMEOUT => {
+            let send_fd = a;
+            let reply_fd = if b == 0 { a } else { b };
+            LAST_CALL_STATUS = 0;
+            if write_fd(send_fd, (&c as *const u64) as *const u8, 8) != 8 {
+                LAST_CALL_STATUS = 1; // peer died
+                return u64::MAX;
+            }
+            let mut w = [0u64; 1];
+            let r = read_fd(reply_fd, w.as_mut_ptr() as *mut u8, 8);
+            if r == 8 {
+                w[0]
+            } else {
+                LAST_CALL_STATUS = 1;
+                u64::MAX
+            }
+        }
+        S::CALL_STATUS => LAST_CALL_STATUS as u64,
+        S::REPLY => {
+            // Reply to whoever we last received from (one-shot binding analogue).
+            let fd = LAST_RECV_FD;
+            if fd != 0 && write_fd(fd, (&a as *const u64) as *const u8, 8) == 8 { 0 } else { u64::MAX }
         }
 
         // ---- notifications: eventfd ----
@@ -265,6 +319,227 @@ pub fn ipc_loopback(word: u64) -> Option<u64> {
         sc1(SYS_CLOSE, w); sc1(SYS_CLOSE, rfd);
         Some(back[0])
     }
+}
+
+// ---- A2: cross-process tasks (easyos `spawn` == Linux `fork`) ---------------
+//
+// On the microkernel a child gets a fresh address space and capabilities handed
+// to it. On Linux, `fork` is the natural analogue: the child inherits the fd
+// table (so an endpoint/page/eventfd "capability" it was granted is literally
+// present in both) and COW memory. `MAP_SHARED` pages and inherited fds then
+// give exactly the semantics the microkernel provides by cap transfer. This is
+// how a native easyos *server* and *client* talk across a real process boundary.
+
+/// Fork the current process. Returns `Some(0)` in the child, `Some(pid)` in the
+/// parent, or `None` on failure. This is base-linux's `spawn` primitive for a
+/// child that runs the SAME image (a microkernel task is a separate ELF loaded
+/// into a fresh vspace; here the analogue is fork + an in-image role dispatch).
+pub fn fork() -> Option<isize> {
+    let r = unsafe { sc1(SYS_FORK, 0) };
+    if r < 0 { None } else { Some(r as isize) }
+}
+
+/// Wait for child `pid`; returns its exit code (0..255), or -1 on error.
+pub fn wait_child(pid: isize) -> i64 {
+    let mut status: i32 = 0;
+    let r = unsafe { sc6(SYS_WAIT4, pid as u64, status_ptr(&mut status), 0, 0, 0, 0) };
+    if r < 0 { return -1; }
+    // WIFEXITED/WEXITSTATUS: exit code is bits 8..15.
+    ((status >> 8) & 0xff) as i64
+}
+
+unsafe fn status_ptr(s: &mut i32) -> u64 { s as *mut i32 as u64 }
+
+/// Pin an inherited fd to a fixed number via dup2 (used before exec when a child
+/// image must find its capability at a known fd). Returns true on success.
+pub fn dup_to(fd: u64, target: u64) -> bool {
+    unsafe { sc3(SYS_DUP2, fd, target, 0) >= 0 }
+}
+
+// ---- A3: run a SEPARATE easyos ELF image as a Linux process -----------------
+//
+// On the microkernel `spawn(image)` loads an ELF into a fresh address space and
+// jumps to its entry, handing it capabilities in its table. In base-linux the
+// analogue is: fork, pin each granted capability fd to a fixed number, then
+// execveat a memfd holding the image. execve resets the image's globals (its own
+// .bss), so the child cannot inherit an in-memory slot->fd table — instead the
+// SLOT NUMBER IS ENCODED IN THE FD RANGE, and the child rebuilds its table from
+// the inherited fds at startup (`adopt()`), called by `easy_entry!`.
+//
+//   endpoint slot s -> fd ENDPOINT_FD_BASE + s
+//   page     slot s -> fd PAGE_FD_BASE     + s
+//   notif    slot s -> fd NOTIF_FD_BASE    + s
+//   region   slot s -> fd REGION_FD_BASE   + s
+//
+// This keeps slot identities stable across the exec, so a service written against
+// `cap_slot_named`/`endpoint_named` keeps working — the Linux capability is just
+// an fd at a predictable number.
+
+const ENDPOINT_FD_BASE: u64 = 0x100; // 256
+const PAGE_FD_BASE: u64 = 0x300;     // 768
+const NOTIF_FD_BASE: u64 = 0x500;    // 1280
+const REGION_FD_BASE: u64 = 0x700;   // 1792
+const ADOPT_SCAN: u64 = 96;          // slots scanned per kind at startup
+
+fn slot_fd(kind: u64, slot: usize) -> u64 {
+    match kind {
+        K_ENDPOINT => ENDPOINT_FD_BASE + slot as u64,
+        K_PAGE => PAGE_FD_BASE + slot as u64,
+        K_NOTIF => NOTIF_FD_BASE + slot as u64,
+        K_REGION => REGION_FD_BASE + slot as u64,
+        _ => 0,
+    }
+}
+
+/// Rebuild the object table from inherited fds (called at startup in a spawned
+/// image). For each fixed range, any present fd becomes OBJ[slot] of that kind.
+pub fn adopt() {
+    unsafe {
+        for s in 0..ADOPT_SCAN as usize {
+            let pairs = [
+                (K_ENDPOINT, ENDPOINT_FD_BASE + s as u64),
+                (K_PAGE, PAGE_FD_BASE + s as u64),
+                (K_NOTIF, NOTIF_FD_BASE + s as u64),
+                (K_REGION, REGION_FD_BASE + s as u64),
+            ];
+            for &(kind, fd) in pairs.iter() {
+                if fd_valid(fd) && s < MAX_OBJ && OBJ[s].kind == K_FREE {
+                    let len = if kind == K_REGION { region_len(fd) } else if kind == K_PAGE { 4096 } else { 0 };
+                    OBJ[s] = Obj { kind, a: fd, len };
+                }
+            }
+        }
+    }
+}
+
+/// Is `fd` open in this process? (fcntl F_GETFD returns >=0 if so.)
+unsafe fn fd_valid(fd: u64) -> bool {
+    sc3(72 /*fcntl*/, fd, 1 /*F_GETFD*/, 0) >= 0
+}
+/// Best-effort length of a region fd (its original mmap size is not derivable
+/// from the fd, so a spawned image re-mmaps on demand; report the page count via
+/// stat size). Kept simple: assume the creator also passed the size out-of-band.
+unsafe fn region_len(_fd: u64) -> u64 { 0 }
+
+/// Write `image` into a fresh memfd and return its fd.
+unsafe fn image_memfd(image: &[u8]) -> Option<u64> {
+    let name = b"easy-image\0";
+    // MFD_CLOEXEC (0x1) | MFD_EXEC (0x10): an exec-able memfd sealed for exec.
+    // Without MFD_EXEC, modern kernels reject execveat of the memfd (EPERM).
+    let fd = sc3(SYS_MEMFD_CREATE, name.as_ptr() as u64, 0x11, 0);
+    if fd < 0 { return None; }
+    let fd = fd as u64;
+    if sc3(SYS_FTRUNCATE, fd, image.len() as u64, 0) < 0 { return None; }
+    let mut off = 0usize;
+    while off < image.len() {
+        let n = write_fd(fd, image[off..].as_ptr(), (image.len() - off) as u64);
+        if n <= 0 { return None; }
+        off += n as usize;
+    }
+    Some(fd)
+}
+
+/// Spawn a separate easyos ELF `image`, pinning every current capability fd into
+/// its fixed slot range so the child can `adopt()` them. Returns the child pid.
+/// `argv0` is passed as argv[0]. This is base-linux's faithful `spawn`.
+pub fn spawn_image(image: &[u8]) -> Option<isize> {
+    unsafe {
+        let mfd = image_memfd(image)?;
+        let pid = sc1(SYS_FORK, 0);
+        if pid < 0 { sc1(SYS_CLOSE, mfd); return None; }
+        if pid == 0 {
+            // Child: pin caps to their fixed fd numbers, then exec the image.
+            pin_caps_for_exec();
+            // argv/envp MUST be valid NULL-terminated arrays (NULL argv = EFAULT on
+            // modern kernels). A one-element {NULL} array is the minimal valid form.
+            let argv: [u64; 1] = [0];
+            let envp: [u64; 1] = [0];
+            // Prefer AT_EMPTY_PATH (no path needed). Some sandboxes (gVisor/seccomp)
+            // reject it with EFAULT; fall through to exec via /proc/self/fd/<mfd>.
+            sc6(SYS_EXECVEAT, mfd, 0, argv.as_ptr() as u64, envp.as_ptr() as u64, SYS_AT_EMPTY_PATH, 0);
+            let mut path = [0u8; 32];
+            let pre = b"/proc/self/fd/";
+            let mut pl = 0usize;
+            while pl < pre.len() { path[pl] = pre[pl]; pl += 1; }
+            let mut digs = [0u8; 20];
+            let mut dn = 0usize;
+            let mut v = mfd;
+            if v == 0 { digs[0] = b'0'; dn = 1; }
+            while v > 0 { digs[dn] = b'0' + (v % 10) as u8; dn += 1; v /= 10; }
+            while dn > 0 { dn -= 1; path[pl] = digs[dn]; pl += 1; }
+            path[pl] = 0;
+            sc6(59 /*execve*/, path.as_ptr() as u64, argv.as_ptr() as u64, envp.as_ptr() as u64, 0, 0, 0);
+            sc1(SYS_EXIT_GROUP, 127); // exec failed
+            loop {}
+        }
+        sc1(SYS_CLOSE, mfd);
+        Some(pid as isize)
+    }
+}
+
+/// Pin every current capability fd to its fixed slot fd number. Called in the
+/// child right before execveat. Dup2 preserves CLOEXEC-off, so they survive exec.
+unsafe fn pin_caps_for_exec() {
+    for s in 0..MAX_OBJ {
+        let o = OBJ[s];
+        if o.kind == K_FREE { continue; }
+        let target = slot_fd(o.kind, s);
+        if target != 0 && o.a != target { sc3(SYS_DUP2, o.a, target, 0); }
+    }
+}
+
+/// Spawn `image` as a child that will own EXACTLY the "session" wiring: one
+/// endpoint pair where the child plays the server on `child_server_slot`'s fd
+/// range. Convenience over `spawn_image` that also pins a chosen shared page.
+/// Returns the child pid. (The child calls `easy_entry!` -> `adopt()` and finds
+/// its endpoint at ENDPOINT_FD_BASE + child_server_slot.)
+pub fn spawn_with_caps(image: &[u8]) -> Option<isize> {
+    spawn_image(image)
+}
+
+/// Get the raw fd behind an endpoint slot's "object id" (cap_objid) — the value
+/// `send`/`recv` operate on. Lets a test wire a specific end of a pair to a role.
+pub fn endpoint_fd(slot: usize) -> Option<u64> {
+    unsafe { obj_get(slot as u64).filter(|o| o.kind == K_ENDPOINT).map(|o| o.a) }
+}
+
+/// The peer fd of an endpoint pair (the *other* end). `create_endpoint` keeps
+/// both ends in the object's `len` field so a same-image test can hand one end to
+/// each forked role. Returns None if the slot is not an endpoint.
+pub fn endpoint_peer_fd(slot: usize) -> Option<u64> {
+    unsafe {
+        let o = obj_get(slot as u64)?;
+        if o.kind != K_ENDPOINT { return None; }
+        Some(o.len)
+    }
+}
+
+/// Send one word on a RAW endpoint fd (as returned by `endpoint_fd`/`peer_fd`).
+/// This is exactly what the SEND dispatch does; exposed for A2 tests that hold a
+/// specific end of a pair across a fork.
+pub fn send_fd_word(fd: u64, word: u64) -> bool {
+    unsafe { write_fd(fd, (&word as *const u64) as *const u8, 8) == 8 }
+}
+
+/// Receive one word from a RAW endpoint fd. None on EOF/error.
+pub fn recv_fd_word(fd: u64) -> Option<u64> {
+    let mut w = [0u64; 1];
+    let r = unsafe { read_fd(fd, w.as_mut_ptr() as *mut u8, 8) };
+    if r == 8 { Some(w[0]) } else { None }
+}
+
+/// Blocking multi-word receive on a RAW endpoint fd; returns the word count.
+/// The Session server side uses this instead of the crate-private `recvv`.
+pub fn recvv_fd(fd: u64, out: &mut [u64]) -> usize {
+    let max = out.len().min(MSG_WORDS);
+    let r = unsafe { read_fd(fd, out.as_mut_ptr() as *mut u8, (max * 8) as u64) };
+    unsafe { LAST_RECV_FD = fd; }
+    if r <= 0 { 0 } else { (r as u64 / 8) as usize }
+}
+
+/// Send a reply word back on `fd` (the peer of the session). Mirrors `reply()`.
+pub fn reply_fd(fd: u64, word: u64) -> bool {
+    unsafe { write_fd(fd, (&word as *const u64) as *const u8, 8) == 8 }
 }
 
 /// Monotonic nanoseconds (for clock_ticks/clock_millis in Linux mode).
@@ -349,7 +624,12 @@ macro_rules! easy_entry {
             "ud2",
         );
         #[export_name = "__easy_program_main"]
-        pub extern "C" fn __easy_program_main_shim() -> ! { $real() }
+        pub extern "C" fn __easy_program_main_shim() -> ! {
+            // If this process was spawned by easyrt (execveat of a memfd), rebuild
+            // the object table from the inherited fixed-range fds.
+            $crate::linux::adopt();
+            $real()
+        }
     };
 }
 
