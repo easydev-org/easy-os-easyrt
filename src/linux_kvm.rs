@@ -516,16 +516,26 @@ fn apply_shadow_sregs(v: &KvmVcpu, s: &mut KvmSregs) {
     // Strip CR4.VMXE (bit 13): the VMM sets it because on the microkernel it IS the hypervisor,
     // but a flattened (non-nested) KVM guest must not have VMXE set — KVM rejects it. Also clear
     // any VMX-only leftover. Everything else the VMM programmed is honoured.
-    if has(VMCS_GUEST_CR4) { s.cr4 = g(VMCS_GUEST_CR4) & !(1u64 << 13); }
+    // CR4: the VMM sets VMXE (bit13) only, because on the microkernel it IS the hypervisor. A
+    // flattened KVM guest must have VMXE=0 but, for 64-bit long mode, PAE=1 (like Firecracker's
+    // setup_long_mode: `sregs.cr4 |= X86_CR4_PAE`). So strip VMXE and force PAE when LME is set.
+    if has(VMCS_GUEST_CR4) {
+        let mut cr4 = g(VMCS_GUEST_CR4) & !(1u64 << 13);
+        if has(VMCS_GUEST_EFER) && (g(VMCS_GUEST_EFER) & (1u64 << 8)) != 0 { cr4 |= 1u64 << 5; } // PAE
+        s.cr4 = cr4;
+    }
     if has(VMCS_GUEST_EFER) { s.efer = g(VMCS_GUEST_EFER); }
 }
 
-fn load_guest_regs(v: &KvmVcpu) -> Option<KvmRegs> {
-    let mut r = unsafe { core::mem::zeroed::<KvmRegs>() };
+fn load_guest_regs(v: &KvmVcpu, cur: KvmRegs) -> KvmRegs {
+    // Keep the vCPU's current GPRs (so RSI=boot_params set via setgpr survives), and take the
+    // entry rip/rsp/rbp/rflags from the VMCS the VMM programmed.
+    let mut r = cur;
     r.rip = v.vmcs_get(VMCS_GUEST_RIP).unwrap_or(0);
     r.rsp = v.vmcs_get(VMCS_GUEST_RSP).unwrap_or(0);
+    r.rbp = r.rsp;
     r.rflags = v.vmcs_get(VMCS_GUEST_RFLAGS).unwrap_or(2);
-    Some(r)
+    r
 }
 
 fn save_gprs_back(v: &mut KvmVcpu, r: &KvmRegs) {
@@ -572,8 +582,10 @@ pub fn run(slot: u64) -> u64 {
             if ioctl(v.vcpu_fd as u64, KVM_GET_SREGS, &mut s as *mut _ as u64) < 0 { return u64::MAX; }
             apply_shadow_sregs(v, &mut s);
             if ioctl(v.vcpu_fd as u64, KVM_SET_SREGS, &mut s as *mut _ as u64) < 0 { return u64::MAX; }
-            if let Some(regs) = load_guest_regs(v) {
-                let mut r = regs;
+            {
+                let mut cur = unsafe { core::mem::zeroed::<KvmRegs>() };
+                let _ = ioctl(v.vcpu_fd as u64, KVM_GET_REGS, &mut cur as *mut _ as u64);
+                let mut r = load_guest_regs(v, cur);
                 if ioctl(v.vcpu_fd as u64, KVM_SET_REGS, &mut r as *mut _ as u64) < 0 { return u64::MAX; }
             }
             v.started = true;
