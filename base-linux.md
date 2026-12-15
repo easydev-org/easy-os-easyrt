@@ -191,6 +191,15 @@ enforced caps, no remote address-space map. Documented, not hidden.
   byte-for-byte → `BASE_LINUX_SQFS_PASS` (sqfs PARSED `0x7002`, client read `0xb10f`).
   sqfs's gzip decompressor (miniz_oxide) is built for linux-gnu and linked with -L.
 
+* **A10 (product)** `base_linux_product.sh` (in easy-os-servers) — **the WHOLE
+  product system in ONE boot**. A single `/etc/manifest` lists hostblk + minixfs
+  (fs), hostnet (net over host sockets), hostfb + compositor (desktop) and one
+  product client; the REAL init spawns them all together and the client exercises
+  fs (write+read /product.bin → FS_OK 0xd101), net (TCP round-trip → NET_OK 0xd102)
+  and desktop (drive the real Wayland compositor → DESK_OK 0xd103, ALL_OK 0xd10f) in
+  that one resident system → `BASE_LINUX_PRODUCT_PASS`. Not individually-verified
+  chains — the full system running together.
+
 ## Where this leaves "easyos on Linux"
 
 Every core product server now runs natively, booted by the real init from
@@ -199,7 +208,7 @@ Every core product server now runs natively, booted by the real init from
 client, host-framebuffer display sink). All over Linux primitives — no VM, no
 virtio, no kernel of ours in the data path.
 
-* **Next**: a single product `/etc/manifest` that boots fs + net + desktop together
-  as one resident system (they are proven individually; composing one manifest is
-  the remaining integration step); and a real DRM/evdev display/input backend in
-  place of the host-file sink.
+* **Remaining**: a real DRM/evdev display/input backend in place of the host-file
+  sink (the compositing/scanout path is proven; the hardware sink is the last piece);
+  and virtio-gpu/input drivers on a real device. Everything else — fs + sqfs + net +
+  desktop — runs natively as one product system.
