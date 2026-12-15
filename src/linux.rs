@@ -419,6 +419,7 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
             let o = match obj_get(a) { Some(o) => o, None => return u64::MAX };
             if o.kind != K_PAGE { return u64::MAX; }
             let va = sc6(SYS_MMAP, 0, o.len, PROT_RW, MAP_SHARED, o.a, 0);
+            dbg(30, o.len, va as u64);
             if va < 0 { u64::MAX } else { va as u64 }
         }
         S::SHARED_PHYS => obj_get(a).map(|o| o.a).unwrap_or(0),
@@ -1179,7 +1180,7 @@ pub fn host_open(path: &[u8], write: bool) -> Option<u64> {
     // yet is created; O_CLOEXEC=0x80000 so it never leaks across spawn. mode=0o644.
     let flags: u64 = if write { 2 | 0o100 } else { 0 } | 0x80000;
     let mode: u64 = if write { 0o644 } else { 0 };
-    let r = unsafe { sc6(SYS_OPENAT, u64::MAX /*AT_FDCWD*/, path.as_ptr() as u64, flags, mode, 0, 0) };
+    let r = unsafe { sc6(SYS_OPENAT, (-100i64) as u64 /*AT_FDCWD*/, path.as_ptr() as u64, flags, mode, 0, 0) };
     if r < 0 { None } else { Some(r as u64) }
 }
 
