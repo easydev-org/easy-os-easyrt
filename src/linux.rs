@@ -46,6 +46,10 @@ const SYS_WAIT4: u64 = 61;     // A2: wait for a child, get its exit status
 const SYS_DUP2: u64 = 33;      // A2: pin an inherited fd to a fixed number across exec
 const SYS_EXECVEAT: u64 = 322; // A3: execute a memfd-resident ELF image (spawn)
 const SYS_AT_EMPTY_PATH: u64 = 0x1000;
+const SYS_SENDMSG: u64 = 46;   // A5: send an fd to a held child (SCM_RIGHTS)
+const SYS_RECVMSG: u64 = 47;   // A5: receive an fd from the parent
+const SYS_POLL: u64 = 7;       // A5: block a held child until the parent releases it
+const SYS_LSEEK: u64 = 8;
 
 const AF_UNIX: u64 = 1;
 const SOCK_SEQPACKET: u64 = 5;
@@ -226,16 +230,23 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
         S::PING => 0x1234,
         S::TICKS_RUN => mono_ns() / 1_000_000,
 
-        // ---- A3: spawn a separate easyos ELF image as a Linux process ----
-        S::SPAWN | S::SPAWN_SUSPEND => {
+        // ---- A3/A5: spawn a separate easyos ELF as a Linux process ----
+        // SPAWN_SUSPEND keeps the child blocked until TASK_START (the init model):
+        // parent grants caps into it (CAP_COPY*) then releases it.
+        S::SPAWN_SUSPEND => {
             let img = core::slice::from_raw_parts(a as *const u8, b as usize);
-            match spawn_image(img) {
-                Some(pid) => pid as u64,
+            spawn_suspended(img).unwrap_or(u64::MAX)
+        }
+        S::SPAWN => {
+            let img = core::slice::from_raw_parts(a as *const u8, b as usize);
+            match spawn_suspended(img) {
+                Some(pid) => { release_child(pid); pid }
                 None => u64::MAX,
             }
         }
+        // TASK_START(pid): release a suspended child. Returns 1 (was suspended).
+        S::TASK_START => if release_child(a) { 1 } else { 0 },
         S::WAIT => wait_child(a as isize) as u64,
-        S::TASK_START => 1, // fork'd children are already running
 
         // ---- objects ----
         S::OBJ_CREATE => match a {
@@ -276,14 +287,28 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
         // `src_slot` with the name hash so it can be found by name, and record it
         // in this task's name table. In base-linux the "grant" is same-process-tree
         // (fork inherits the table; exec serialises it), so we just record.
+        S::CAP_COPY => {
+            // CAP_COPY(src_slot, target, rights). If target is a held child pid,
+            // pass the fd to it (unnamed). Otherwise local no-op (fd already ours).
+            if held_find(b).is_some() {
+                return if grant_unnamed(b, a as usize) { a } else { u64::MAX };
+            }
+            a
+        }
         S::CAP_COPY_NAMED => {
-            // Map the object kind to the kernel's kind_tag convention used by
-            // cap_slot_named/endpoint_named: 0=Endpoint, 1=SharedPage, 3=Region,
-            // 4=Notification (5=Device).
+            // CAP_COPY_NAMED(src_slot, target, rights|hash<<32). If `target` is a
+            // held (suspended) child pid, pass the fd to it via SCM_RIGHTS and
+            // remember its name. Otherwise it is a local self-grant: record locally.
+            let h = c >> 32;
+            // Decode the name from the hash? We only have the hash here (easyrt
+            // passes it), so record by hash — endpoint_named uses the same hash.
+            if held_find(b).is_some() {
+                let ok = grant_hash(b, a as usize, h);
+                return if ok { a } else { u64::MAX };
+            }
+            // local: record (kind, hash) -> slot
             let okind = obj_get(a).map(|o| o.kind).unwrap_or(0);
             let tag = match okind { K_ENDPOINT => 0, K_PAGE => 1, K_REGION => 3, K_NOTIF => 4, _ => 5 };
-            // name hash is the high 32 bits of `c` (rights in the low 32).
-            let h = c >> 32;
             unsafe {
                 if NNAMES < MAX_NAMES {
                     let mut i = 0usize; let mut dup = false;
@@ -291,7 +316,7 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
                     if !dup { NAMES[NNAMES] = NameEnt { kind: tag, hash: h, slot: a }; NNAMES += 1; }
                 }
             }
-            a // the slot in this task
+            a
         }
         // CAP_FIND_NAME(kind_tag, hash) -> slot
         S::CAP_FIND_NAME => {
@@ -324,19 +349,29 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
         S::SHARED_PHYS => obj_get(a).map(|o| o.a).unwrap_or(0),
 
         S::REGION_CREATE => {
+            // A SharedRegion is backed by a memfd so it can be passed to a child and
+            // re-mapped there (anonymous mmap cannot cross processes). `a` = pages.
             if a == 0 { return u64::MAX; }
             let len = a * 4096;
-            let va = sc6(SYS_MMAP, 0, len, PROT_RW, MAP_PRIVATE_ANON, u64::MAX, 0);
-            if va < 0 { return u64::MAX; }
-            match obj_alloc(K_REGION, va as u64, len) {
+            let fd = sc3(SYS_MEMFD_CREATE, b"easy-region\0".as_ptr() as u64, 0, 0);
+            if fd < 0 { return u64::MAX; }
+            let fd = fd as u64;
+            if sc3(SYS_FTRUNCATE, fd, len, 0) < 0 { sc1(SYS_CLOSE, fd); return u64::MAX; }
+            match obj_alloc(K_REGION, fd, len) {
                 Some(s) => s as u64,
-                None => { sc3(SYS_MUNMAP, va as u64, len, 0); u64::MAX }
+                None => { sc1(SYS_CLOSE, fd); u64::MAX }
             }
         }
-        S::REGION_MAP => obj_get(a).filter(|o| o.kind == K_REGION).map(|o| o.a).unwrap_or(u64::MAX),
+        S::REGION_MAP => {
+            // mmap the region's memfd into THIS process; cache the VA in obj.a.
+            let o = match obj_get(a) { Some(o) => o, None => return u64::MAX };
+            if o.kind != K_REGION { return u64::MAX; }
+            let va = sc6(SYS_MMAP, 0, o.len, PROT_RW, MAP_SHARED, o.a, 0);
+            if va < 0 { u64::MAX } else { va as u64 }
+        }
         S::REGION_PHYS => obj_get(a).map(|o| o.a).unwrap_or(0),
         S::REGION_PAGES => obj_get(a).map(|o| o.len / 4096).unwrap_or(0),
-        S::REGION_FRAME => obj_get(a).map(|o| o.a + b * 4096).unwrap_or(0),
+        S::REGION_FRAME => 0, // no physical addresses in base-linux (no DMA)
 
         // ---- IPC: one SEQPACKET message per send/recv. The endpoint id passed by
         //      the typed API is `cap_objid` = the kept fd, so use it directly. ----
@@ -361,19 +396,24 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
             }
         }
 
-        // ---- Session RPC: call = write on send fd, then read reply on the reply
-        //      fd; reply = write on the fd the last message arrived on. A session
-        //      is ONE bidirectional SOCK_SEQPACKET pair. ----
+        // ---- Session RPC. init grants the client and server the two ends of ONE
+        //      SOCK_SEQPACKET pair for a named session ("echo"), so the channel is
+        //      full-duplex: the client writes its end, the server reads/serves and
+        //      `reply()`s back on the end it received from; the client reads its
+        //      end. We therefore read the reply from the SAME fd we sent on (the
+        //      `reply_fd` argument is accepted for API parity with the kernel's
+        //      separate reply endpoint, but the duplex socketpair makes send/recv
+        //      symmetric). ----
         S::CALL | S::CALL_TIMEOUT => {
             let send_fd = a;
-            let reply_fd = if b == 0 { a } else { b };
+            let _ = b; // reply_ep: same duplex channel
             LAST_CALL_STATUS = 0;
             if write_fd(send_fd, (&c as *const u64) as *const u8, 8) != 8 {
                 LAST_CALL_STATUS = 1; // peer died
                 return u64::MAX;
             }
             let mut w = [0u64; 1];
-            let r = read_fd(reply_fd, w.as_mut_ptr() as *mut u8, 8);
+            let r = read_fd(send_fd, w.as_mut_ptr() as *mut u8, 8);
             if r == 8 {
                 w[0]
             } else {
@@ -391,7 +431,7 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
                           out_caps: u64, out_ncaps: u64 }
             let d = &*(a as *const Desc);
             let send_fd = d.send_ep;
-            let reply_fd = if d.reply_ep == 0 { d.send_ep } else { d.reply_ep };
+            let _ = d.reply_ep;
             LAST_CALL_STATUS = 0;
             let nbytes = d.in_nwords * 8;
             if write_fd(send_fd, d.in_words as *const u8, nbytes) != nbytes as i64 {
@@ -399,7 +439,7 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
                 return u64::MAX;
             }
             let max = d.out_nwords * 8;
-            let r = read_fd(reply_fd, d.out_words as *mut u8, max);
+            let r = read_fd(send_fd, d.out_words as *mut u8, max);
             if r < 0 {
                 LAST_CALL_STATUS = 1;
                 0
@@ -452,14 +492,231 @@ pub fn ipc_loopback(word: u64) -> Option<u64> {
     }
 }
 
-// ---- A2: cross-process tasks (easyos `spawn` == Linux `fork`) ---------------
+// ---- A5: faithful spawn_suspended / grant / start_task (the real init model) --
 //
-// On the microkernel a child gets a fresh address space and capabilities handed
-// to it. On Linux, `fork` is the natural analogue: the child inherits the fd
-// table (so an endpoint/page/eventfd "capability" it was granted is literally
-// present in both) and COW memory. `MAP_SHARED` pages and inherited fds then
-// give exactly the semantics the microkernel provides by cap transfer. This is
-// how a native easyos *server* and *client* talk across a real process boundary.
+// The microkernel lets a parent spawn a child STOPPED, copy capabilities into the
+// child's table, then release it. Linux cannot rewrite a child's fd table after
+// fork, so base-linux uses the standard mechanism for handing fds to a not-yet-
+// exec'd child: a control SOCK_SEQPACKET socketpair + SCM_RIGHTS.
+//
+//   spawn_suspended(image): memfd(image); socketpair(ctrl); fork.
+//     child : close parent end; BLOCK receiving grant messages on ctrl; each grant
+//             carries one fd + (kind, slot, name_hash); dup2 it to the fixed
+//             slot fd; on the GO message, serialise the name table, then exec the
+//             memfd. It runs the image only after `start_task`.
+//     parent: return (pid) and remember (pid -> ctrl_fd, mfd).
+//   grant(pid, src_slot, name): send src_slot's fd over that child's ctrl socket.
+//   start_task(pid):  send GO.
+//
+// The exec'd image's adopt() then rebuilds its object + name tables from the same
+// fixed fd ranges and NAMES_FD it would get from a direct spawn.
+
+const MAX_HELD: usize = 32;
+#[derive(Clone, Copy)]
+struct Held { pid: u64, ctrl: u64, mfd: u64, used: bool }
+static mut HELD: [Held; MAX_HELD] = [Held { pid: 0, ctrl: 0, mfd: 0, used: false }; MAX_HELD];
+
+fn held_find(pid: u64) -> Option<usize> {
+    unsafe { (0..MAX_HELD).find(|&i| HELD[i].used && HELD[i].pid == pid) }
+}
+
+// struct iovec / msghdr must match the kernel ABI exactly.
+#[repr(C)]
+struct IoVec { base: u64, len: u64 }
+#[repr(C)]
+struct MsgHdr {
+    name: u64, namelen: u32, _pad0: u32,
+    iov: u64, iovlen: u64,
+    control: u64, controllen: u64,
+    flags: i32, _pad1: i32,
+}
+
+/// Send one grant (or the GO marker) to a held child over `ctrl`, optionally
+/// transferring `fd` via SCM_RIGHTS. `words` = [op, kind, slot, name_hash].
+unsafe fn ctrl_send(ctrl: u64, fd: i64, words: &[u64; 4]) -> bool {
+    let mut wbuf = *words;
+    let mut iov = IoVec { base: (&mut wbuf) as *mut [u64; 4] as u64, len: 32 };
+    let mut cbuf = [0u8; 32];
+    let mut controllen = 0usize;
+    if fd >= 0 {
+        controllen = 24; // cmsghdr(16) + int + padding
+        *(cbuf.as_mut_ptr() as *mut u64) = controllen as u64;      // cmsg_len
+        *(cbuf.as_mut_ptr().add(8) as *mut i32) = 1;               // SOL_SOCKET
+        *(cbuf.as_mut_ptr().add(12) as *mut i32) = 1;              // SCM_RIGHTS
+        *(cbuf.as_mut_ptr().add(16) as *mut i32) = fd as i32;      // the fd
+    }
+    let mh = MsgHdr {
+        name: 0, namelen: 0, _pad0: 0,
+        iov: (&mut iov) as *mut IoVec as u64, iovlen: 1,
+        control: cbuf.as_mut_ptr() as u64, controllen: controllen as u64,
+        flags: 0, _pad1: 0,
+    };
+    sc6(SYS_SENDMSG, ctrl, (&mh) as *const MsgHdr as u64, 0, 0, 0, 0) == 32
+}
+
+const CTRL_OP_GRANT: u64 = 0;
+const CTRL_OP_GO: u64 = 1;
+
+// A held child's capabilities are pinned to fds HOLD_FD_BASE + slot, where `slot`
+// is a SINGLE global counter across all kinds — so slot indices are globally unique
+// and adopt() can reconstruct the exact table with no per-kind collisions.
+const HOLD_FD_BASE: u64 = 0x100; // 256
+
+/// Child-side counter of the next global slot to hand out for its caps.
+static mut CHILD_NEXT_SLOT: u64 = 0;
+unsafe fn child_next_slot() -> usize { let s = CHILD_NEXT_SLOT as usize; CHILD_NEXT_SLOT += 1; s }
+
+/// Child side (runs in the forked child, before exec). Blocks until GO, receiving
+/// and installing caps. Never returns on success (execve). `mfd` is the image.
+unsafe fn child_hold(mfd: u64, ctrl: u64) -> ! {
+    // Install received caps. Track (tag, hash, slot) for the name table.
+    let mut names: [(u64, u64, u64); MAX_NAMES] = [(0, 0, 0); MAX_NAMES];
+    let mut nn = 0usize;
+    let mut wbuf = [0u64; 4];
+    loop {
+        let mut cbuf = [0u8; 32];
+        let mut iov = IoVec { base: wbuf.as_mut_ptr() as u64, len: 32 };
+        let mut mh = MsgHdr {
+            name: 0, namelen: 0, _pad0: 0,
+            iov: (&mut iov) as *mut IoVec as u64, iovlen: 1,
+            control: cbuf.as_mut_ptr() as u64, controllen: 32, flags: 0, _pad1: 0,
+        };
+        let r = sc6(SYS_RECVMSG, ctrl, (&mut mh) as *mut MsgHdr as u64, 0, 0, 0, 0);
+        if r <= 0 { sc1(SYS_EXIT_GROUP, 126); loop {} } // parent died before GO
+        let op = wbuf[0];
+        if op == CTRL_OP_GO { break; }
+        // op == GRANT: wbuf = [op, tag, slot(unused, parent sends 0), hash].
+        // The CHILD assigns the global slot so indices never collide across kinds.
+        let tag = wbuf[1]; let hash = wbuf[3];
+        let slot = child_next_slot();
+        let target = HOLD_FD_BASE + slot as u64;
+        if mh.controllen >= 24 {
+            let fd = *(cbuf.as_ptr().add(16) as *const i32) as u64;
+            if fd != target { sc3(SYS_DUP2, fd, target, 0); sc1(SYS_CLOSE, fd); }
+        }
+        if nn < MAX_NAMES { names[nn] = (tag, hash, slot as u64); nn += 1; }
+    }
+    // Serialise the object table (tag, slot) + name table (tag, hash, slot) into a
+    // single NAMES_FD record so adopt() rebuilds both exactly:
+    //   [n_obj] n_obj*(tag, slot)  [n_name] n_name*(tag, hash, slot)
+    let nfd = sc3(SYS_MEMFD_CREATE, b"easy-names\0".as_ptr() as u64, 0x1, 0);
+    if nfd >= 0 {
+        let nfd = nfd as u64;
+        let total_slots = CHILD_NEXT_SLOT as usize;
+        let mut buf = [0u64; 1 + MAX_NAMES * 2 + 1 + MAX_NAMES * 3];
+        let mut o = 0usize;
+        buf[o] = total_slots as u64; o += 1;
+        // We only have names[] (which includes every granted slot, named or not,
+        // because we push every grant). Emit (tag, slot) for each.
+        for i in 0..nn { buf[o] = names[i].0; o += 1; buf[o] = names[i].2; o += 1; }
+        buf[o] = nn as u64; o += 1;
+        for i in 0..nn { buf[o] = names[i].0; o += 1; buf[o] = names[i].1; o += 1; buf[o] = names[i].2; o += 1; }
+        write_fd(nfd, buf.as_ptr() as *const u8, (o * 8) as u64);
+        sc3(SYS_LSEEK, nfd, 0, 0);
+        sc3(SYS_DUP2, nfd, NAMES_FD, 0);
+        sc1(SYS_CLOSE, nfd);
+    }
+    sc1(SYS_CLOSE, ctrl);
+    // exec the image via /proc/self/fd/<mfd>
+    let argv: [u64; 1] = [0];
+    let envp: [u64; 1] = [0];
+    sc6(SYS_EXECVEAT, mfd, 0, argv.as_ptr() as u64, envp.as_ptr() as u64, SYS_AT_EMPTY_PATH, 0);
+    // fallback: /proc/self/fd path
+    let mut path = [0u8; 32];
+    let pre = b"/proc/self/fd/";
+    let mut pl = 0usize;
+    while pl < pre.len() { path[pl] = pre[pl]; pl += 1; }
+    let mut digs = [0u8; 20]; let mut dn = 0usize; let mut v = mfd;
+    if v == 0 { digs[0] = b'0'; dn = 1; }
+    while v > 0 { digs[dn] = b'0' + (v % 10) as u8; dn += 1; v /= 10; }
+    while dn > 0 { dn -= 1; path[pl] = digs[dn]; pl += 1; }
+    path[pl] = 0;
+    sc6(59, path.as_ptr() as u64, argv.as_ptr() as u64, envp.as_ptr() as u64, 0, 0, 0);
+    sc1(SYS_EXIT_GROUP, 127);
+    loop {}
+}
+
+/// Spawn `image` STOPPED (child blocks until `release_child`). Returns the child
+/// pid (== the microkernel "tid"). Faithful base-linux `spawn_suspended`.
+pub fn spawn_suspended(image: &[u8]) -> Option<u64> {
+    unsafe {
+        let mfd = image_memfd(image)?;
+        let mut sv = [0i32; 2]; // sv[0]=parent, sv[1]=child
+        if sc6(SYS_SOCKETPAIR, AF_UNIX, SOCK_SEQPACKET, 0, sv.as_mut_ptr() as u64, 0, 0) != 0 {
+            sc1(SYS_CLOSE, mfd); return None;
+        }
+        let pid = sc1(SYS_FORK, 0);
+        if pid < 0 { sc1(SYS_CLOSE, mfd); sc1(SYS_CLOSE, sv[0] as u64); sc1(SYS_CLOSE, sv[1] as u64); return None; }
+        if pid == 0 {
+            // child
+            sc1(SYS_CLOSE, sv[0] as u64);
+            child_hold(mfd, sv[1] as u64)
+        }
+        sc1(SYS_CLOSE, sv[1] as u64);
+        // record
+        let mut i = 0usize;
+        while i < MAX_HELD && HELD[i].used { i += 1; }
+        if i >= MAX_HELD { sc1(SYS_CLOSE, mfd); sc1(SYS_CLOSE, sv[0] as u64); return None; }
+        HELD[i] = Held { pid: pid as u64, ctrl: sv[0] as u64, mfd, used: true };
+        Some(pid as u64)
+    }
+}
+
+fn obj_kind_tag(slot: usize) -> u64 {
+    unsafe { match obj_get(slot as u64).map(|o| o.kind) { Some(K_ENDPOINT)=>0, Some(K_PAGE)=>1, Some(K_REGION)=>3, Some(K_NOTIF)=>4, _=>5 } }
+}
+
+pub fn release_child(pid: u64) -> bool {
+    if let Some(hi) = held_find(pid) {
+        unsafe {
+            let words = [CTRL_OP_GO, 0, 0, 0];
+            let ok = ctrl_send(HELD[hi].ctrl, -1, &words);
+            sc1(SYS_CLOSE, HELD[hi].ctrl);
+            sc1(SYS_CLOSE, HELD[hi].mfd);
+            HELD[hi].used = false;
+            ok
+        }
+    } else { false }
+}
+
+
+/// Per-endpoint grant alternation: a Linux endpoint is a SOCK_SEQPACKET *pair*, so
+/// when one endpoint object is granted to TWO parties (a session provider and its
+/// client) each must receive a DIFFERENT end of the pair, else they'd share one fd
+/// and never exchange data. We hand `a` to the 1st grant and the peer `len` to the
+/// 2nd (then alternate back). This reproduces the single-kernel-endpoint model where
+/// both sides hold a cap to the same bidirectional object.
+static mut EP_GRANT_N: [u64; MAX_OBJ] = [0; MAX_OBJ];
+
+/// Grant `src_slot` to held child `pid`, tagged with name-hash `hash` (0 = unnamed).
+/// Sends the object's fd via SCM_RIGHTS. The child assigns the slot (global counter)
+/// and records (tag, hash, slot) in its own table, so no slot coordination is needed.
+pub fn grant_hash(pid: u64, src_slot: usize, hash: u64) -> bool {
+    if let Some(hi) = held_find(pid) {
+        unsafe {
+            let o = match obj_get(src_slot as u64) { Some(o) => o, None => return false };
+            let tag = match o.kind { K_ENDPOINT => 0, K_PAGE => 1, K_REGION => 3, K_NOTIF => 4, _ => 5 };
+            // For an endpoint granted to multiple parties, alternate the two ends so
+            // sender and receiver are on opposite sides of the pair.
+            let fd = if o.kind == K_ENDPOINT && src_slot < MAX_OBJ {
+                let n = EP_GRANT_N[src_slot];
+                EP_GRANT_N[src_slot] = n + 1;
+                if n % 2 == 0 { o.a } else { o.len } // len holds the peer fd
+            } else {
+                o.a
+            };
+            let words = [CTRL_OP_GRANT, tag, 0, hash];
+            ctrl_send(HELD[hi].ctrl, fd as i64, &words)
+        }
+    } else { false }
+}
+
+/// Ungated self-grant used by CAP_COPY(src, target, rights).
+pub fn grant_unnamed(pid: u64, src_slot: usize) -> bool {
+    if held_find(pid).is_some() { grant_hash(pid, src_slot, 0) }
+    else { true } // local copy — the fd is already in our table
+}
+
 
 /// Fork the current process. Returns `Some(0)` in the child, `Some(pid)` in the
 /// parent, or `None` on failure. This is base-linux's `spawn` primitive for a
@@ -523,42 +780,37 @@ fn slot_fd(kind: u64, slot: usize) -> u64 {
     }
 }
 
-/// Rebuild the object table from inherited fds (called at startup in a spawned
-/// image). For each fixed range, any present fd becomes OBJ[slot] of that kind.
+/// Rebuild the object + name tables from the inherited NAMES_FD record written by
+/// child_hold. Format: [n_obj] n_obj*(tag, slot) [n_name] n_name*(tag, hash, slot).
 pub fn adopt() {
     unsafe {
-        for s in 0..ADOPT_SCAN as usize {
-            let pairs = [
-                (K_ENDPOINT, ENDPOINT_FD_BASE + s as u64),
-                (K_PAGE, PAGE_FD_BASE + s as u64),
-                (K_NOTIF, NOTIF_FD_BASE + s as u64),
-                (K_REGION, REGION_FD_BASE + s as u64),
-            ];
-            for &(kind, fd) in pairs.iter() {
-                if fd_valid(fd) && s < MAX_OBJ && OBJ[s].kind == K_FREE {
-                    let len = if kind == K_REGION { region_len(fd) } else if kind == K_PAGE { 4096 } else { 0 };
-                    OBJ[s] = Obj { kind, a: fd, len };
-                }
+        if !fd_valid(NAMES_FD) { return; }
+        sc3(SYS_LSEEK, NAMES_FD, 0, 0);
+        let mut hdr = [0u64; 1];
+        if read_fd(NAMES_FD, hdr.as_mut_ptr() as *mut u8, 8) != 8 { return; }
+        let n_obj = (hdr[0] as usize).min(MAX_OBJ);
+        for _ in 0..n_obj {
+            let mut pair = [0u64; 2]; // (tag, slot)
+            if read_fd(NAMES_FD, pair.as_mut_ptr() as *mut u8, 16) != 16 { return; }
+            let tag = pair[0]; let slot = pair[1] as usize;
+            if slot >= MAX_OBJ { continue; }
+            let fd = HOLD_FD_BASE + slot as u64;
+            let okind = match tag { 0 => K_ENDPOINT, 1 => K_PAGE, 3 => K_REGION, 4 => K_NOTIF, _ => K_FREE };
+            if okind != K_FREE && fd_valid(fd) {
+                let len = if okind == K_REGION { region_len(fd) } else if okind == K_PAGE { 4096 } else { 0 };
+                OBJ[slot] = Obj { kind: okind, a: fd, len };
             }
         }
-        // Rebuild the name table from the serialized NAMES_FD, if present.
-        if fd_valid(NAMES_FD) {
-            let mut rec = [0u64; 2]; // (kind, hash) per entry; slot is implied by
-            // We serialize as: [n] then n*3 u64 (kind, hash, slot). Read all.
-            let mut hdr = [0u64; 1];
-            if read_fd(NAMES_FD, hdr.as_mut_ptr() as *mut u8, 8) == 8 {
-                let n = (hdr[0] as usize).min(MAX_NAMES);
-                let mut i = 0usize;
-                while i < n {
-                    let mut triple = [0u64; 3];
-                    if read_fd(NAMES_FD, triple.as_mut_ptr() as *mut u8, 24) != 24 { break; }
-                    NAMES[i] = NameEnt { kind: triple[0], hash: triple[1], slot: triple[2] };
-                    i += 1;
-                }
-                NNAMES = i;
-            }
-            let _ = rec;
+        // Name table
+        let mut nh = [0u64; 1];
+        if read_fd(NAMES_FD, nh.as_mut_ptr() as *mut u8, 8) != 8 { return; }
+        let n_name = (nh[0] as usize).min(MAX_NAMES);
+        for i in 0..n_name {
+            let mut triple = [0u64; 3];
+            if read_fd(NAMES_FD, triple.as_mut_ptr() as *mut u8, 24) != 24 { break; }
+            NAMES[i] = NameEnt { kind: triple[0], hash: triple[1], slot: triple[2] };
         }
+        NNAMES = n_name;
     }
 }
 
@@ -569,7 +821,12 @@ unsafe fn fd_valid(fd: u64) -> bool {
 /// Best-effort length of a region fd (its original mmap size is not derivable
 /// from the fd, so a spawned image re-mmaps on demand; report the page count via
 /// stat size). Kept simple: assume the creator also passed the size out-of-band.
-unsafe fn region_len(_fd: u64) -> u64 { 0 }
+/// Length of a region's backing memfd: seek to end (SEEK_END=2), then back to 0.
+unsafe fn region_len(fd: u64) -> u64 {
+    let end = sc3(SYS_LSEEK, fd, 0, 2);
+    sc3(SYS_LSEEK, fd, 0, 0);
+    if end < 0 { 0 } else { end as u64 }
+}
 
 /// Write `image` into a fresh memfd and return its fd.
 unsafe fn image_memfd(image: &[u8]) -> Option<u64> {
@@ -811,3 +1068,13 @@ macro_rules! easy_entry {
     };
 }
 
+/// On the microkernel target the program's `main` IS the ELF entry `_start`; the
+/// kernel jumps to it with a correctly aligned stack, so no shim is needed.
+#[cfg(not(target_os = "linux"))]
+#[macro_export]
+macro_rules! easy_entry {
+    ($real:ident) => {
+        #[export_name = "_start"]
+        pub extern "C" fn __easy_program_start_shim() -> ! { $real() }
+    };
+}
