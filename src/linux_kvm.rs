@@ -75,6 +75,7 @@ const KVM_EXIT_IRQ_WINDOW_OPEN: u32 = 7;
 const KVM_EXIT_X86_RDMSR: u32 = 29;
 const KVM_EXIT_X86_WRMSR: u32 = 30;
 const KVM_EXIT_INTR: u32 = 10;
+const KVM_EXIT_FAIL_ENTRY_R: u32 = 9;
 
 // ---- x86 KVM structs (asm/kvm.h) --------------------------------------------
 #[repr(C)]
@@ -543,6 +544,14 @@ pub fn run(slot: u64) -> u64 {
                 r.rcx = idx as u64;
                 let _ = ioctl(v.vcpu_fd as u64, KVM_SET_REGS, &r as *const _ as u64);
                 31 // EXIT_RDMSR
+            }
+            KVM_EXIT_FAIL_ENTRY_R => {
+                // KVM rejected the guest state (invalid VMCS/sregs). Keep KVM's reason in
+                // exit_qual for EXITINFO and report VM-entry-failed (0xFFFF) so the VMM
+                // treats it as a hard backend error, exactly like the microkernel path.
+                let u = krun.add(RUN_UNION);
+                v.exit_qual = core::ptr::read_unaligned(u as *const u64);
+                0xFFFF
             }
             _ => 1, // everything else -> Yield (let the run loop re-enter)
         }
