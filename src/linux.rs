@@ -305,7 +305,14 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
             }
             u64::MAX
         }
-        S::CAP_LAST => { unsafe { NAMES[NNAMES.saturating_sub(1)].slot } }
+        S::CAP_LAST => {
+            // "The cap slot received with the last message, or <0 if none." base-linux
+            // has no kernel cap transfer over IPC (SCM_RIGHTS is a later milestone),
+            // so a normal RPC carries NO capability: return -1 (i64::MAX as u64 is
+            // wrong; the caller compares `last_cap_slot() >= 0`). We return -1.
+            let _ = NAMES;
+            (-1i64) as u64
+        }
         S::CAP_COUNT => unsafe { (NNAMES as u64) },
 
         S::SHARED_MAP => {
@@ -372,6 +379,32 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
             } else {
                 LAST_CALL_STATUS = 1;
                 u64::MAX
+            }
+        }
+        // CALLV(desc): multi-word request/reply. desc is a CallDescRaw pointer
+        // {send_ep, reply_ep, in_words, in_nwords, ..., out_words, out_nwords, ...}.
+        // Write in_words on send_ep, then read up to out_nwords reply words.
+        S::CALLV => {
+            #[repr(C)]
+            struct Desc { send_ep: u64, reply_ep: u64, in_words: u64, in_nwords: u64,
+                          in_caps: u64, in_ncaps: u64, out_words: u64, out_nwords: u64,
+                          out_caps: u64, out_ncaps: u64 }
+            let d = &*(a as *const Desc);
+            let send_fd = d.send_ep;
+            let reply_fd = if d.reply_ep == 0 { d.send_ep } else { d.reply_ep };
+            LAST_CALL_STATUS = 0;
+            let nbytes = d.in_nwords * 8;
+            if write_fd(send_fd, d.in_words as *const u8, nbytes) != nbytes as i64 {
+                LAST_CALL_STATUS = 1;
+                return u64::MAX;
+            }
+            let max = d.out_nwords * 8;
+            let r = read_fd(reply_fd, d.out_words as *mut u8, max);
+            if r < 0 {
+                LAST_CALL_STATUS = 1;
+                0
+            } else {
+                (r as u64) / 8
             }
         }
         S::CALL_STATUS => LAST_CALL_STATUS as u64,
@@ -681,6 +714,12 @@ pub fn reply_fd(fd: u64, word: u64) -> bool {
     unsafe { write_fd(fd, (&word as *const u64) as *const u8, 8) == 8 }
 }
 
+/// Send a multi-word message on a RAW endpoint fd (as `sendv` does).
+pub fn sendv_fd(fd: u64, words: &[u64]) -> bool {
+    let n = words.len().min(MSG_WORDS);
+    unsafe { write_fd(fd, words.as_ptr() as *const u8, (n * 8) as u64) == (n * 8) as i64 }
+}
+
 /// Monotonic nanoseconds (for clock_ticks/clock_millis in Linux mode).
 pub fn mono_ns() -> u64 {
     let mut ts = [0u64; 2]; // (sec, nsec)
@@ -772,13 +811,3 @@ macro_rules! easy_entry {
     };
 }
 
-/// On the microkernel target the program's `main` IS the ELF entry `_start`; the
-/// kernel jumps to it with a correctly aligned stack, so no shim is needed.
-#[cfg(not(target_os = "linux"))]
-#[macro_export]
-macro_rules! easy_entry {
-    ($real:ident) => {
-        #[export_name = "_start"]
-        pub extern "C" fn __easy_program_start_shim() -> ! { $real() }
-    };
-}

@@ -149,6 +149,20 @@ pub mod sys {
 
 pub use sys as nr;
 
+/// Cross-world entry point. A program writes its entry as `fn main() -> !` and
+/// declares `easyrt::easy_entry!(main);` at module scope. On the microkernel this
+/// emits `_start` forwarding to `main` (the kernel jumps to `_start` with a ready
+/// stack). On the base-linux target the Linux variant (in `linux.rs`) emits a
+/// stack-realigning `_start` shim + `adopt()`; see docs/base-linux.md.
+#[cfg(not(target_os = "linux"))]
+#[macro_export]
+macro_rules! easy_entry {
+    ($real:ident) => {
+        #[export_name = "_start"]
+        pub extern "C" fn __easy_program_start_shim() -> ! { $real() }
+    };
+}
+
 /// base-linux backend: only compiled for the Linux user-space target. Everything
 /// else (the microkernel target) uses the `int 0x80` bodies above.
 #[cfg(target_os = "linux")]
