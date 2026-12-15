@@ -1461,10 +1461,18 @@ pub const FS_BUF_PATH_MAX: usize = 256;
 /// single reply word. The server maps the SAME pages (recv_buffer) and replies to
 /// THIS caller via the one-shot reply capability — fully concurrent-safe.
 pub fn fs_buf_call(req_ep: u64, rep_ep: u64, op: u64, buf: &SharedBuffer) -> u64 {
-    // ONE packed word (op<<32 | buflen) + the buffer cap, sent with the plain
-    // send/recv transport (the proven product path: fs_read_all/fs_write_all on
-    // 24d632e). The path lives INSIDE the caller's buffer, so the shared endpoint
-    // carries no state; the server wraps each request in a serialized region.
+    // ONE packed word (op<<32 | buflen) + the buffer cap, sent as an seL4 Call
+    // (Session::callv). The kernel stamps the request with a one-shot reply
+    // binding, so the server replies to EXACTLY this caller (e::reply); concurrent
+    // fs clients are therefore demultiplexed correctly even on the shared fs
+    // request/reply endpoints. The caller must hold SEND on `req_ep` and RECV on
+    // `rep_ep` (the fs interface grants both). The path lives INSIDE the caller's
+    // own buffer, so the endpoint carries no per-client state.
+    //
+    // NB: this requires a kernel whose Call() delivers the reply correctly when
+    // the server was not yet blocked (easy-os-kernel >= the sched Call-wake fix;
+    // without it the first calls returned an empty reply). fs_conc_regress.sh
+    // validates true concurrent correctness on such a kernel.
     let word = ((op & 0xffff_ffff) << 32) | (buf.len() as u64 & 0xffff_ffff);
     let sess = Session::new(req_ep, rep_ep);
     let inw = [word];
