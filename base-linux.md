@@ -212,3 +212,25 @@ virtio, no kernel of ours in the data path.
   sink (the compositing/scanout path is proven; the hardware sink is the last piece);
   and virtio-gpu/input drivers on a real device. Everything else — fs + sqfs + net +
   desktop — runs natively as one product system.
+
+## KVM flattening vs nested (VCPU mechanism), and why real kernels need nested
+
+The `linux_kvm.rs` backend flattens the easyos VCPU/VMX ABI onto KVM: VCPU_CREATE ->
+KVM_CREATE_VM/VCPU, VMWRITE/VMREAD -> a shadow VMCS, RUN -> KVM_SET_SREGS/REGS + KVM_RUN +
+exit translation. A self-built 64-bit guest (identity page tables, `out 0x3f8,'H'; hlt`)
+runs and produces the exact VMX IO-exit encoding the VMM expects — the mechanism works.
+
+BUT a *real* kernel (a Linux bzImage, a BSD ELF) triple-faults at paging-enable under the
+flattened model. The reason is intrinsic to flattening: the easyos VMM is an **L1
+hypervisor** — it computes the CPUID/MSR policy itself (`policy::cpuid` masks LA57, SMAP,
+SMEP, AVX512, ... which is exactly what makes these guests boot) and handles CPUID/RDMSR/
+WRMSR exits in its run loop. Under flattening, **L0 KVM owns CPUID and MSRs**, so those
+exits never reach the VMM and its policy never runs; the guest sees the raw host CPUID and,
+for example, takes a #GP on an instruction it only enabled because the VMM would have masked
+the feature.
+
+The faithful mapping is **nested virtualization**: keep the VMM as L1, hand its VMCS to KVM
+via `KVM_SET_NESTED_STATE` (KVM_CAP_NESTED_STATE; `struct kvm_nested_state` +
+`KVM_STATE_NESTED_VMX_VMCS`) so KVM (L0) runs the L2 guest *with the VMM's own VMCS/EPT*, and
+`VCPU_RUN` = KVM_RUN on the L1 vCPU. Then VMREAD/VMWRITE/EXITINFO/CPUID/MSR all behave
+exactly as on the microkernel, and real kernels boot unchanged. That is the next block.
