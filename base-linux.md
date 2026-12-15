@@ -120,8 +120,22 @@ its object+name tables into `NAMES_FD` and execs the image; `adopt()` rebuilds
 them. A Linux endpoint is a socketpair, so when one endpoint object is granted to
 two parties (provider + client) each gets a different end of the pair.
 
-CI: the easy-os-servers `regress` workflow has a **base-linux** job that runs BOTH
-`base_linux_a4.sh` and `base_linux_boot.sh` on the standard runner (no KVM/qemu);
+* **A6 (fs)** `base_linux_fs.sh` (in easy-os-servers) — the **REAL minix filesystem
+  server runs natively over a HOST-FILE block device**. `hostblk_rs` speaks the
+  exact virtio_blk sector protocol (`blk-req`/`blk-rep` + the `blk-data` shared
+  page) but is backed by a minix image on the host; the unmodified `minixfs_rs`
+  mounts it and serves sessions. A real fs client opens a Genode-style session
+  (minting a reply endpoint + transferring its cap via SCM_RIGHTS) →
+  `BASE_LINUX_FS_PASS`. The host-file I/O (`host_open`/`pread`/`pwrite`/`size`)
+  and in-band capability transfer (`SEND_CAPS`/`CALLV` + `adopt` of received fds:
+  socket→endpoint, memfd→page; `CAP_FIND`) are in the `linux` backend.
+  *Known follow-up*: the file **read/write dataspace** buffer RPC (a second
+    capability transfer of the buffer page) is the next step; the block-device
+    mount and the session handshake are proven here.
+
+CI: the easy-os-servers `regress` workflow has a **base-linux** job that runs
+`base_linux_a4.sh`, `base_linux_boot.sh` AND `base_linux_fs.sh` on the standard
+runner (no KVM/qemu);
 the easy-os-easyrt repo also has its own `base-linux` workflow for A1–A3. All
 manual-trigger, the always-available correctness net for the ABI.
 
@@ -132,9 +146,9 @@ enforced caps, no remote address-space map. Documented, not hidden.
 
 ## Roadmap
 
-* **A1–A5 (done)** in-process datapath, cross-process IPC, spawn a separate ELF,
-  name-based caps, the REAL calcserver, and the REAL init+manifest system boot.
-* **Next** host-service backends for the remaining product servers: fs →
-  host filesystem (minixfs/sqfs), net → host sockets (netstack), desktop →
-  DRM/evdev — replacing virtio MMIO, which has no place in a Linux process. Then a
-  full product manifest that boots fs + net + desktop natively.
+* **A1–A6 (done)** in-process datapath, cross-process IPC, spawn a separate ELF,
+  name-based caps, the REAL calcserver, the REAL init+manifest system, and the REAL
+  minixfs mounted over a host-file block device (+ real fs client session).
+* **Next**: the fs dataspace read/write buffer RPC; then net (netstack over host
+  sockets) and desktop (DRM/evdev); then a full product manifest that boots
+  fs + net + desktop natively.
