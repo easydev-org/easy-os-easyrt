@@ -422,26 +422,29 @@ const VMCS_GUEST_GDTR_LIMIT: u32 = 0x4810;
 const VMCS_GUEST_IDTR_BASE: u32 = 0x6818;
 const VMCS_GUEST_IDTR_LIMIT: u32 = 0x4812;
 
-fn load_guest_state(v: &KvmVcpu) -> Option<KvmSregs> {
-    let g = |f: u32| v.vmcs_get(f).unwrap_or(0) as u64;
-    let g32 = |f: u32| v.vmcs_get(f).unwrap_or(0) as u32;
-    let mut s = unsafe { core::mem::zeroed::<KvmSregs>() };
-    s.cs = seg_from_ar(g(VMCS_GUEST_CS_SEL as u32) as u16, g(0x6808), g32(VMCS_GUEST_CS_LIMIT), g(VMCS_GUEST_CS_AR), 0);
-    s.ds = seg_from_ar(g(VMCS_GUEST_DS_SEL as u32) as u16, g(0x680C), g32(VMCS_GUEST_DS_LIMIT), g(VMCS_GUEST_DS_AR), 0);
-    s.es = seg_from_ar(g(VMCS_GUEST_ES_SEL as u32) as u16, 0, g32(VMCS_GUEST_ES_LIMIT), g(VMCS_GUEST_ES_AR), 0);
-    s.ss = seg_from_ar(g(VMCS_GUEST_SS_SEL as u32) as u16, 0, g32(VMCS_GUEST_SS_LIMIT), g(VMCS_GUEST_SS_AR), 0);
-    s.fs = seg_from_ar(g(VMCS_GUEST_FS_SEL as u32) as u16, 0, g32(VMCS_GUEST_FS_LIMIT), g(VMCS_GUEST_FS_AR), 0);
-    s.gs = seg_from_ar(g(VMCS_GUEST_GS_SEL as u32) as u16, 0, g32(VMCS_GUEST_GS_LIMIT), g(VMCS_GUEST_GS_AR), 0);
-    s.tr = seg_from_ar(g(VMCS_GUEST_TR_SEL as u32) as u16, 0, g32(VMCS_GUEST_TR_LIMIT), g(VMCS_GUEST_TR_AR), 0);
-    s.gdt.base = g(VMCS_GUEST_GDTR_BASE as u32);
-    s.gdt.limit = g32(VMCS_GUEST_GDTR_LIMIT) as u16;
-    s.idt.base = g(VMCS_GUEST_IDTR_BASE as u32);
-    s.idt.limit = g32(VMCS_GUEST_IDTR_LIMIT) as u16;
-    s.cr0 = g(VMCS_GUEST_CR0 as u32);
-    s.cr3 = g(VMCS_GUEST_CR3 as u32);
-    s.cr4 = g(VMCS_GUEST_CR4 as u32);
-    s.efer = g(VMCS_GUEST_EFER as u32);
-    Some(s)
+// Override only the sregs fields the VMM programmed into the shadow VMCS. Fields the
+// VMM did not set keep KVM's valid defaults (TR/LDT/APIC base, etc.). A segment is
+// applied only if its selector/AR was written, so an unset one keeps KVM's default.
+fn apply_shadow_sregs(v: &KvmVcpu, s: &mut KvmSregs) {
+    let has = |f: u32| v.vmcs_get(f).is_some();
+    let g = |f: u32| v.vmcs_get(f).unwrap_or(0);
+    if has(VMCS_GUEST_CS_AR) {
+        s.cs = seg_from_ar(g(VMCS_GUEST_CS_SEL) as u16, g(0x6808), g(VMCS_GUEST_CS_LIMIT) as u32, g(VMCS_GUEST_CS_AR), 0);
+    }
+    if has(VMCS_GUEST_DS_AR) {
+        s.ds = seg_from_ar(g(VMCS_GUEST_DS_SEL) as u16, g(0x680C), g(VMCS_GUEST_DS_LIMIT) as u32, g(VMCS_GUEST_DS_AR), if g(VMCS_GUEST_DS_SEL)==0 {1} else {0});
+    }
+    if has(VMCS_GUEST_ES_AR) { s.es = seg_from_ar(g(VMCS_GUEST_ES_SEL) as u16, 0, g(VMCS_GUEST_ES_LIMIT) as u32, g(VMCS_GUEST_ES_AR), if g(VMCS_GUEST_ES_SEL)==0 {1} else {0}); }
+    if has(VMCS_GUEST_SS_AR) { s.ss = seg_from_ar(g(VMCS_GUEST_SS_SEL) as u16, 0, g(VMCS_GUEST_SS_LIMIT) as u32, g(VMCS_GUEST_SS_AR), if g(VMCS_GUEST_SS_SEL)==0 {1} else {0}); }
+    if has(VMCS_GUEST_FS_AR) { s.fs = seg_from_ar(g(VMCS_GUEST_FS_SEL) as u16, 0, g(VMCS_GUEST_FS_LIMIT) as u32, g(VMCS_GUEST_FS_AR), if g(VMCS_GUEST_FS_SEL)==0 {1} else {0}); }
+    if has(VMCS_GUEST_GS_AR) { s.gs = seg_from_ar(g(VMCS_GUEST_GS_SEL) as u16, 0, g(VMCS_GUEST_GS_LIMIT) as u32, g(VMCS_GUEST_GS_AR), if g(VMCS_GUEST_GS_SEL)==0 {1} else {0}); }
+    if has(VMCS_GUEST_TR_AR) { s.tr = seg_from_ar(g(VMCS_GUEST_TR_SEL) as u16, 0, g(VMCS_GUEST_TR_LIMIT) as u32, g(VMCS_GUEST_TR_AR), 0); }
+    if has(VMCS_GUEST_GDTR_BASE) { s.gdt.base = g(VMCS_GUEST_GDTR_BASE); s.gdt.limit = g(VMCS_GUEST_GDTR_LIMIT) as u16; }
+    if has(VMCS_GUEST_IDTR_BASE) { s.idt.base = g(VMCS_GUEST_IDTR_BASE); s.idt.limit = g(VMCS_GUEST_IDTR_LIMIT) as u16; }
+    if has(VMCS_GUEST_CR0) { s.cr0 = g(VMCS_GUEST_CR0); }
+    if has(VMCS_GUEST_CR3) { s.cr3 = g(VMCS_GUEST_CR3); }
+    if has(VMCS_GUEST_CR4) { s.cr4 = g(VMCS_GUEST_CR4); }
+    if has(VMCS_GUEST_EFER) { s.efer = g(VMCS_GUEST_EFER); }
 }
 
 fn load_guest_regs(v: &KvmVcpu) -> Option<KvmRegs> {
@@ -464,9 +467,14 @@ pub fn run(slot: u64) -> u64 {
     unsafe {
         let v = match VCPUS.get_mut(slot as usize) { Some(v) if v.used => v, _ => return u64::MAX };
         register_memslot(v);
-        // Push guest architectural state the VMM programmed into the shadow VMCS.
-        if let Some(sregs) = load_guest_state(v) {
-            let mut s = sregs;
+        // Push guest architectural state onto KVM. Start from KVM's OWN valid default
+        // sregs (so TR/LDT/APIC base and other must-be-valid fields are sane) and
+        // override only what the VMM programmed into the shadow VMCS. This avoids
+        // KVM_EXIT_FAIL_ENTRY from an incomplete hand-built segment/TR state.
+        {
+            let mut s = unsafe { core::mem::zeroed::<KvmSregs>() };
+            if ioctl(v.vcpu_fd as u64, KVM_GET_SREGS, &mut s as *mut _ as u64) < 0 { return u64::MAX; }
+            apply_shadow_sregs(v, &mut s);
             if ioctl(v.vcpu_fd as u64, KVM_SET_SREGS, &mut s as *mut _ as u64) < 0 { return u64::MAX; }
         }
         if let Some(regs) = load_guest_regs(v) {
