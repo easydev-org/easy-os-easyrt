@@ -15,7 +15,8 @@ mode deliberately trades isolation guarantees for observability.
 `easyrt`'s entire user-space ABI funnels through two functions, `sys::raw3` and
 `sys::raw4`. That is the only `unsafe` primitive in user space. We switch the
 **body** by target, leaving every typed wrapper (`send`, `recv`, `create_shared_page`,
-`create_notification`, `SharedPage::map`, …) byte-identical across both worlds:
+`create_notification`, `SharedPage::map`, `Session::rpc`, `spawn`, …) byte-identical
+across both worlds:
 
 | | microkernel (`x86_64-unknown-none`) | base-linux (`x86_64-unknown-linux-gnu`) |
 |---|---|---|
@@ -27,11 +28,13 @@ The dispatcher decodes the **same easyos syscall numbers** and drives Linux:
 | easyos mechanism | Linux primitive |
 |---|---|
 | endpoint / session | `AF_UNIX` `SOCK_SEQPACKET` pair (one message = one IPC) |
+| Session `call`/`reply` | one bidirectional socketpair; reply to the last-received fd |
 | shared page | `memfd_create` + `mmap` (zero-copy, fd-passable) |
 | shared region | anonymous `mmap` |
 | notification | `eventfd` (notify = write, wait = read) |
 | capability | a file descriptor (the only capability Linux has) |
-| task (A2) | a Linux process (`fork` + `execve`, fd passing via `SCM_RIGHTS`) |
+| task (`fork`) | a Linux process (inherits fds = capabilities) |
+| `spawn` (a separate ELF) | `fork` + `execveat` of a `memfd` image |
 | log | `write(2)` in the kernel's exact `[mk] … (rdi=N)` format |
 
 So existing QEMU test parsers (`rdi=(\d+)`) work unchanged against native runs.
@@ -44,7 +47,8 @@ SSE spill (`movaps`) faults. The microkernel sets up a normal post-`call` stack.
 `easyrt::easy_entry!(main)` bridges this:
 
 * base-linux: emits an asm `_start` shim (`and rsp,-16; call …`) that calls
-  `main`, giving it the normal stack layout.
+  `main`, giving it the normal stack layout; also calls `linux::adopt()` so a
+  spawned image rebuilds its capability table from inherited fds.
 * microkernel: emits `_start` forwarding to `main` (the kernel jumps straight in).
 
 ## Freestanding symbols
@@ -53,32 +57,54 @@ A `-nostdlib` Linux binary still references `memcpy`/`memset`/`memcmp` (slices)
 and `rust_eh_personality` (the linux-gnu `core` is built with unwinding).
 `easyrt::linux` provides them — byte-correct, the only crate allowed `unsafe`.
 
+## Capabilities across `spawn`
+
+`spawn(image)` forks, pins every current capability fd into a **fixed per-kind fd
+range** (endpoint `0x100+`, page `0x300+`, notif `0x500+`, region `0x700+`), then
+`execveat`s the memfd image. The spawned program's `easy_entry!` calls `adopt()`,
+which rebuilds the object table from those fd numbers — so **slot identities survive
+the exec**, and a service written against the normal cap API keeps working. (exec
+uses `execveat(AT_EMPTY_PATH)` with a `/proc/self/fd/<n>` fallback, because some
+sandboxes reject `AT_EMPTY_PATH` with `EFAULT`.)
+
 ## Build & run
 
 ```sh
-# builds easyrt for linux-gnu, then each test program, then runs it natively
 bash <easyrt>/tests/base_linux_regress.sh
-# -> hello PASS, ipcsm PASS, BASELINUX_ALL_PASS
+# -> hello PASS
+# -> ipcsm PASS   (shared page + notification + endpoint datapath)
+# -> mp PASS      (two processes share memory + IPC)
+# -> session PASS (typed Session RPC across a process boundary)
+# -> spawn PASS   (a SEPARATE easyos service ELF exec'd as a process + RPC)
+# -> BASELINUX_ALL_PASS
 ```
 
 Requirements: `rustc` + the `x86_64-unknown-linux-gnu` target. **No KVM, no
 QEMU, no root.** Contrast with the microkernel regressions, which need `/dev/kvm`.
 
-## Verified today (milestone A1)
+## Verified (milestones A1–A3)
 
-`tests/base_linux_regress.sh` proves, natively:
-* `hello` — a program runs and logs `BASE_LINUX_OK` (0xA00002), exit 0.
-* `ipc_shared_notify` — a **SharedPage** round-trips data (memfd+mmap), a
-  **Notification** signals+waits (eventfd), and an **Endpoint** round-trips a word
-  (SOCK_SEQPACKET) → `BASE_LINUX_IPC_PASS` (0xA00003), exit 0.
+`tests/base_linux_regress.sh` proves, natively, exit 0 for each:
+
+* **A1** `hello` — runs and logs `BASE_LINUX_OK` (0xA00002).
+  `ipcsm` — a **SharedPage** round-trips data (memfd+mmap), a **Notification**
+  signals+waits (eventfd), an **Endpoint** round-trips a word (SOCK_SEQPACKET).
+* **A2** `mp` — two `fork`ed processes share a `MAP_SHARED` page and an inherited
+  endpoint: child writes 64 bytes + sends a hash; parent reads the page, recomputes
+  the hash, they match. `session` — a typed `Session::rpc(ADD,…)` from one process
+  to another, served with `recvv`/`reply`.
+* **A3** `spawn` — a **separate easyos service ELF** is written to a memfd,
+  `execveat`ed as a real Linux process, rebuilds its caps via `adopt()`, and serves
+  two Session RPCs (100+23, 1000+234); the launcher verifies both replies.
+
+## Honest ceiling
+
+Never a capability-security boundary; always a dev/CI/debug platform. No kernel-
+enforced caps, no remote address-space map. Documented, not hidden.
 
 ## Roadmap
 
-* **A1 (done)** in-process datapath: log/exit/yield/clock, shared page, notification,
-  endpoint loopback.
-* **A2** cross-process: `spawn` = `fork`+`execve`, pass endpoint/page fds with
-  `SCM_RIGHTS`; run an easyos *server* + *client* as two Linux processes.
-* **A3** host services: fs → host filesystem, net → host sockets, desktop →
-  DRM/evdev (replacing virtio MMIO, which has no place in a Linux process).
-* **Honest ceiling**: never a capability-security boundary; always a dev/CI/debug
-  platform. Documented, not hidden.
+* **A1–A3 (done)** in-process datapath, cross-process IPC, spawn a separate ELF.
+* **Next** host services: fs → host filesystem (or a real block file), net → host
+  sockets, desktop → DRM/evdev — replacing virtio MMIO, which has no place in a
+  Linux process. Then a full `run` manifest that boots the product servers natively.
