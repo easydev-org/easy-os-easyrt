@@ -892,6 +892,24 @@ pub fn find_endpoint_nth(nth: usize) -> Option<u64> {
     cap_objid(slot)
 }
 
+/// Resolve an Endpoint capability BY NAME within a service's declared name list.
+/// `declared` is the exact ordered list of session names this service put in its
+/// manifest (`provides` then `wants`, in order); `name` is the one it wants. Because
+/// init grants one Endpoint cap per declared name IN ORDER, the ordinal of `name`
+/// in `declared` is exactly its Endpoint cap index — so callers never write a bare
+/// `find_endpoint_nth(0/1/2)`. Returns the endpoint id, or None if `name` is not in
+/// `declared` (a programming error, caught at the call site, not a silent misroute).
+pub fn find_named_endpoint(declared: &[&[u8]], name: &[u8]) -> Option<u64> {
+    let mut i = 0usize;
+    while i < declared.len() {
+        if declared[i] == name {
+            return find_endpoint_nth(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Rights bits (mirror of the kernel's Rights mask).
 pub const CAP_READ: u8 = 1 << 0;
 pub const CAP_WRITE: u8 = 1 << 1;
