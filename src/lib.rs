@@ -190,7 +190,7 @@ pub fn sendv(ep: u64, words: &[u64]) {
 }
 
 /// Blocking receive of up to `out.len()` words into `out`; returns the count.
-pub fn recvv(ep: u64, out: &mut [u64]) -> usize {
+pub(crate) fn recvv(ep: u64, out: &mut [u64]) -> usize {
     (unsafe { sys::raw3(sys::RECVV, ep, out.as_mut_ptr() as u64, out.len() as u64) }) as usize
 }
 
@@ -279,15 +279,6 @@ pub fn send_cap(ep: u64, word: u64, cap_slot: usize) {
     unsafe { sys::raw4(sys::SEND_CAPS, ep, word, slots.as_ptr() as u64, 1) };
 }
 
-/// Send multiple words on `ep` transferring `cap_slots` (a reply carrying caps).
-pub fn sendv_caps(ep: u64, words: &[u64], cap_slots: &[usize]) {
-    // SENDV carries only words; for caps we use SEND_CAPS with word[0] and words
-    // are not supported together, so for the IDL cap path we send word[0] + caps.
-    let _ = words;
-    if let Some(&c) = cap_slots.first() {
-        send_cap(ep, words.first().copied().unwrap_or(0), c);
-    }
-}
 
 /// Atomic Call: send `word` on `send_ep`, receive the reply on `reply_ep`.
 pub fn call(send_ep: u64, reply_ep: u64, word: u64) -> u64 {
@@ -307,7 +298,7 @@ pub type CallResult = Result<u64, u32>;
 /// Call that fails cleanly instead of blocking forever: returns the reply word, or
 /// `u64::MAX` if the peer died or `timeout_ticks` elapsed. Pair with
 /// `call_status()` to distinguish "the server returned 0xFFFF..." from an error.
-pub fn call_timeout(send_ep: u64, reply_ep: u64, word: u64, timeout_ticks: u64) -> u64 {
+pub(crate) fn call_timeout(send_ep: u64, reply_ep: u64, word: u64, timeout_ticks: u64) -> u64 {
     unsafe { sys::raw4(sys::CALL_TIMEOUT, send_ep, reply_ep, word, timeout_ticks) }
 }
 
@@ -359,26 +350,7 @@ pub fn notify_try(notif_slot: usize) -> u64 {
 /// word. The server receives the cap (last_cap_slot) and replies to THIS caller
 /// via the kernel one-shot reply binding. Used for dataspace READ_INTO/WRITE_FROM.
 // SAFETY: SYS_CALLV reads a CallDescRaw we fully initialise here.
-/// Single-word call via SYS_CALLV (no caps). Same syscall family as call_cap,
-/// which vecserver/vecclient prove works with a server that replies via
-/// sendv/send to the client's reply endpoint.
-pub fn call1v(send_ep: u64, reply_ep: u64, word: u64) -> u64 {
-    let sess = Session::new(send_ep, reply_ep);
-    let inw = [word];
-    let mut out = [0u64; 1];
-    let mut outcaps = [0usize; 1];
-    let n = sess.callv(&inw, &[], &mut out, &mut outcaps).unwrap_or(0);
-    if n >= 1 { out[0] } else { 0 }
-}
 
-pub fn call_cap(send_ep: u64, reply_ep: u64, word: u64, cap_slot: usize) -> u64 {
-    let sess = Session::new(send_ep, reply_ep);
-    let inw = [word];
-    let mut out = [0u64; 1];
-    let mut outcaps = [0usize; 1];
-    let n = sess.callv(&inw, &[cap_slot], &mut out, &mut outcaps).unwrap_or(0);
-    if n >= 1 { out[0] } else { 0 }
-}
 
 /// Reply to the caller of the last received `Call` via the kernel's one-shot
 /// reply capability. No endpoint argument — the destination is fixed to the
@@ -729,7 +701,7 @@ pub fn task_resume(tid: usize) -> bool {
 /// Map the caller's SharedPage (capability `page_slot`) into task `tid` at virtual
 /// address `va` (page-aligned). Zero-copy fix-up a fault supervisor performs before
 /// resuming a faulted child. Returns the VA, or None.
-pub fn map_into(tid: usize, page_slot: usize, va: u64) -> Option<u64> {
+pub(crate) fn map_into(tid: usize, page_slot: usize, va: u64) -> Option<u64> {
     let r = unsafe { sys::raw3(sys::MAP_INTO, tid as u64, page_slot as u64, va) };
     if r == u64::MAX { None } else { Some(r) }
 }
@@ -755,39 +727,6 @@ pub const STARTUP_VA: u64 = 0x86_0000_0000;
 pub const STARTUP_MAGIC: u64 = 0x5354_4152_5455_5031; // "STARTUP1"
 const BL_OFF: usize = 1024; // string blob begins here within the page
 
-/// Fill a startup page (mapped at `page`, writable) with argv/env. Returns the
-/// total bytes used, or None if it does not fit. Parent calls this on a shared
-/// page it owns, then `map_into(child, page_slot, STARTUP_VA)`.
-pub fn fill_startup(page: *mut u8, argv: &[&[u8]], env: &[&[u8]], handles: &[u64]) -> Option<usize> {
-    unsafe {
-        core::ptr::write_bytes(page, 0, 4096);
-        w64(page, 0, STARTUP_MAGIC);
-        w64(page, 8, argv.len() as u64);
-        w64(page, 16, env.len() as u64);
-        w64(page, 24, handles.len() as u64);
-        let mut hdr = 32usize;
-        let mut blob = BL_OFF;
-        // argv
-        for a in argv {
-            if blob + a.len() > 4096 { return None; }
-            w64(page, hdr, blob as u64); w64(page, hdr + 8, a.len() as u64); hdr += 16;
-            core::ptr::copy_nonoverlapping(a.as_ptr(), page.add(blob), a.len());
-            blob += a.len();
-        }
-        // env
-        for e in env {
-            if blob + e.len() > 4096 { return None; }
-            w64(page, hdr, blob as u64); w64(page, hdr + 8, e.len() as u64); hdr += 16;
-            core::ptr::copy_nonoverlapping(e.as_ptr(), page.add(blob), e.len());
-            blob += e.len();
-        }
-        // handles
-        for h in handles {
-            w64(page, hdr, *h); hdr += 8;
-        }
-        Some(blob)
-    }
-}
 
 #[inline]
 fn w64(p: *mut u8, off: usize, v: u64) {
@@ -801,27 +740,9 @@ fn r64(p: *const u8, off: usize) -> u64 {
     v
 }
 
-/// True if a startup page is present at STARTUP_VA (the child was launched with
-/// one). A program launched directly (no launcher) sees no magic and falls back.
-pub fn has_startup() -> bool {
-    unsafe { r64(STARTUP_VA as *const u8, 0) == STARTUP_MAGIC }
-}
-pub fn startup_argc() -> usize { unsafe { r64(STARTUP_VA as *const u8, 8) as usize } }
-pub fn startup_envc() -> usize { unsafe { r64(STARTUP_VA as *const u8, 16) as usize } }
-pub fn startup_handlec() -> usize { unsafe { r64(STARTUP_VA as *const u8, 24) as usize } }
+pub(crate) fn startup_argc() -> usize { unsafe { r64(STARTUP_VA as *const u8, 8) as usize } }
+pub(crate) fn startup_envc() -> usize { unsafe { r64(STARTUP_VA as *const u8, 16) as usize } }
 
-/// Copy argv[i] into `dst` (returns bytes written, 0 if out of range). Offsets are
-/// in the {off,len} table at page[32..].
-pub fn startup_argv(i: usize, dst: &mut [u8]) -> usize {
-    read_entry(0, i, dst)
-}
-pub fn startup_env(i: usize, dst: &mut [u8]) -> usize {
-    read_entry(startup_argc(), i, dst)
-}
-pub fn startup_handle(i: usize) -> u64 {
-    let base = 32 + (startup_argc() + startup_envc()) * 16;
-    unsafe { r64(STARTUP_VA as *const u8, base + i * 8) }
-}
 fn read_entry(argv_base_entries: usize, i: usize, dst: &mut [u8]) -> usize {
     let hdr = 32 + (argv_base_entries + i) * 16;
     let off = unsafe { r64(STARTUP_VA as *const u8, hdr) } as usize;
@@ -887,7 +808,19 @@ pub fn find_endpoint() -> Option<u64> {
 }
 /// Endpoint ID behind the `nth` Endpoint capability (to distinguish, e.g., a
 /// server's RECV endpoint from a reply endpoint when both were granted).
-pub fn find_endpoint_nth(nth: usize) -> Option<u64> {
+/// Resolve a service's Endpoint capability by its TYPED ordinal
+/// (`manifest::endpoint::Ord`). This is the primary way a service obtains an
+/// endpoint it was granted at a fixed position (e.g. `endpoint(manifest::endpoint::REQ)`
+/// or `endpoint(manifest::ep_nth(preset::NET, iface::TCP_REQ_RECV))`). It never
+/// exposes a bare integer to callers.
+pub fn endpoint(ord: manifest::endpoint::Ord) -> Option<u64> {
+    find_endpoint_nth(ord.index())
+}
+
+/// Low-level ordinal lookup by a raw index. PRIVATE: services use `endpoint(Ord)`
+/// (typed) or `find_named_endpoint()` (by name). Kept off the public surface so no
+/// service can hand a bare `0/1/2` to it.
+pub(crate) fn find_endpoint_nth(nth: usize) -> Option<u64> {
     let slot = find_cap_nth(CAP_ENDPOINT, nth)?;
     cap_objid(slot)
 }
@@ -952,15 +885,15 @@ pub fn cap_copy(src_slot: usize, target: usize, rights: u8) -> Option<usize> {
 
 /// A packed RPC request: opcode in the high 32 bits, argument in the low 32.
 #[inline]
-pub fn pack(op: u32, arg: u32) -> u64 {
+pub(crate) fn pack(op: u32, arg: u32) -> u64 {
     ((op as u64) << 32) | (arg as u64)
 }
 #[inline]
-pub fn unpack_op(word: u64) -> u32 {
+pub(crate) fn unpack_op(word: u64) -> u32 {
     (word >> 32) as u32
 }
 #[inline]
-pub fn unpack_arg(word: u64) -> u32 {
+pub(crate) fn unpack_arg(word: u64) -> u32 {
     (word & 0xFFFF_FFFF) as u32
 }
 
@@ -1204,7 +1137,7 @@ pub trait Server {
 /// endpoint; replies use the one-shot Call binding, so concurrent Callers are
 /// still demultiplexed. A request is `[op, word1.., buflen]` when it carries a
 /// buffer cap, else `[op, arg]`.
-pub fn serve_server<S: Server>(req_ep: u64, reply_ep: u64, mut srv: S) -> ! {
+pub(crate) fn serve_server<S: Server>(req_ep: u64, reply_ep: u64, mut srv: S) -> ! {
     let _ = reply_ep; // replies ride the one-shot binding (seL4); kept for API parity
     loop {
         let mut inw = [0u64; MSG_WORDS];
@@ -1312,16 +1245,8 @@ where
 pub fn rd_u8(b: &[u8], o: usize) -> u8 { *b.get(o).unwrap_or(&0) }
 
 #[inline]
-pub fn rd_u16(b: &[u8], o: usize) -> u16 {
-    if o + 2 > b.len() { return 0; }
-    u16::from_le_bytes([b[o], b[o + 1]])
-}
 
 #[inline]
-pub fn rd_u32(b: &[u8], o: usize) -> u32 {
-    if o + 4 > b.len() { return 0; }
-    u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
-}
 
 #[inline]
 pub fn rd_u64(b: &[u8], o: usize) -> u64 {
@@ -1332,17 +1257,10 @@ pub fn rd_u64(b: &[u8], o: usize) -> u64 {
 }
 
 #[inline]
-pub fn wr_u8(b: &mut [u8], o: usize, v: u8) { if o < b.len() { b[o] = v; } }
 
 #[inline]
-pub fn wr_u16(b: &mut [u8], o: usize, v: u16) {
-    if o + 2 <= b.len() { b[o..o + 2].copy_from_slice(&v.to_le_bytes()); }
-}
 
 #[inline]
-pub fn wr_u32(b: &mut [u8], o: usize, v: u32) {
-    if o + 4 <= b.len() { b[o..o + 4].copy_from_slice(&v.to_le_bytes()); }
-}
 
 #[inline]
 pub fn wr_u64(b: &mut [u8], o: usize, v: u64) {
@@ -1458,21 +1376,7 @@ pub fn recv_buffer(len: usize) -> Option<SharedBuffer> {
     SharedBuffer::from_cap(slot as usize, len)
 }
 
-/// Map a SharedRegion capability and return a slice of `len` bytes over it
-/// (read-only). Safe wrapper for "the kernel handed me a region of known length".
-pub fn region_read(cap_slot: usize, len: usize) -> Option<&'static [u8]> {
-    let base = region_map(cap_slot)?;
-    // SAFETY: the region cap maps at least `len` bytes; the slice is tied to the
-    // region's program-lifetime mapping (callers treat regions as process-lived).
-    Some(unsafe { core::slice::from_raw_parts(base as *const u8, len) })
-}
 
-/// Map a SharedRegion capability read/write and return a mutable slice of `len`.
-pub fn region_write(cap_slot: usize, len: usize) -> Option<&'static mut [u8]> {
-    let base = region_map(cap_slot)?;
-    // SAFETY: as above; the caller asserts exclusive use of this region slice.
-    Some(unsafe { core::slice::from_raw_parts_mut(base as *mut u8, len) })
-}
 
 /// Volatile 64-bit read from `base + off` (for shared rings/registers written by
 /// another agent or hardware; the compiler must not cache the value). Safe wrapper
@@ -1637,7 +1541,7 @@ impl Reply {
 
 /// Decode a raw fs reply word into Ok(value) / Err(errno).
 #[inline]
-pub fn decode_reply(word: u64) -> Result<u64, u32> {
+pub(crate) fn decode_reply(word: u64) -> Result<u64, u32> {
     Reply(word).decode()
 }
 
@@ -2022,9 +1926,6 @@ pub fn clock_ticks() -> u64 {
 
 /// Timer frequency in Hz (ticks per second).
 #[inline]
-pub fn clock_hz() -> u64 {
-    unsafe { core::ptr::read_volatile((CLOCK_VA + 16) as *const u64) }
-}
 
 /// Milliseconds since boot.
 #[inline]
