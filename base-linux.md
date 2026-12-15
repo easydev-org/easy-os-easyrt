@@ -96,6 +96,12 @@ QEMU, no root.** Contrast with the microkernel regressions, which need `/dev/kvm
 * **A3** `spawn` — a **separate easyos service ELF** is written to a memfd,
   `execveat`ed as a real Linux process, rebuilds its caps via `adopt()`, and serves
   two Session RPCs (100+23, 1000+234); the launcher verifies both replies.
+  `a3named` — the same, but the service resolves its endpoint with
+  `endpoint_named(b"calc-req")` (**by name**, the exact call calcserver/fs make)
+  across the exec boundary, proving the capability-name model is faithful.
+
+CI: .github/workflows/base-linux.yml runs the whole suite on any Linux runner
+(no KVM/qemu), manual trigger — the always-available correctness net for the ABI.
 
 ## Honest ceiling
 
