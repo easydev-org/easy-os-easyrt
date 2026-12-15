@@ -54,6 +54,8 @@ pub mod sys {
     pub const CAP_DERIVE: u64 = 73;
     pub const CAP_REVOKE: u64 = 74;
     pub const CAP_COPY: u64 = 75;
+    pub const CAP_COPY_NAMED: u64 = 127;
+    pub const CAP_FIND_NAME: u64 = 128;
     pub const TASK_CREATE: u64 = 80;
     pub const SET_SUPERVISOR: u64 = 81;
     pub const FAULT_INFO: u64 = 82;
@@ -869,6 +871,39 @@ pub fn set_priority(tid: usize, prio: u8) -> bool {
 pub fn cap_copy(src_slot: usize, target: usize, rights: u8) -> Option<usize> {
     let r = unsafe { sys::raw3(sys::CAP_COPY, src_slot as u64, target as u64, rights as u64) };
     if r == u64::MAX { None } else { Some(r as usize) }
+}
+
+/// Grants the capability in `src_slot` to `target`, tagging it with the NAME `name`.
+/// The receiver resolves it with `endpoint_named(name)` — independent of the grant
+/// ORDER (no ordinals). Rights (low 32) and the name-hash (high 32) ride in one word.
+pub fn cap_copy_named(src_slot: usize, target: usize, rights: u8, name: &[u8]) -> Option<usize> {
+    let h = name_hash(name);
+    let r = unsafe { sys::raw3(sys::CAP_COPY_NAMED, src_slot as u64, target as u64, (rights as u64) | (h << 32)) };
+    if r == u64::MAX { None } else { Some(r as usize) }
+}
+
+/// FNV-1a 32-bit of a name: the stable tag used to name capabilities. Same name ->
+/// same tag on every build/consumer, so grants are matched by NAME not position.
+pub const fn name_hash(name: &[u8]) -> u64 {
+    let mut h: u64 = 0x811c9dc5;
+    let mut i = 0usize;
+    while i < name.len() {
+        h = ((h ^ (name[i] as u64)) & 0xffff_ffff).wrapping_mul(0x01000193) & 0xffff_ffff;
+        i += 1;
+    }
+    h
+}
+
+/// Resolve an Endpoint capability BY NAME: the capability this task was granted and
+/// tagged with `name` (e.g. `endpoint_named(b"echo")` or `b"fs-open"`). Returns the
+/// endpoint id, or None. This is the order-independent replacement for ordinal
+/// lookup: init tags each grant with the session/interface name, the service asks by
+/// name. Enables arbitrary grant reordering without breaking anyone.
+pub fn endpoint_named(name: &[u8]) -> Option<u64> {
+    let h = name_hash(name);
+    let r = unsafe { sys::raw4(sys::CAP_FIND_NAME, 0 /*Endpoint*/, h, 0, 0) };
+    if r == u64::MAX { return None; }
+    cap_objid(r as usize)
 }
 
 // ---- Session / RPC abstraction (Genode-style) ----------------------------
