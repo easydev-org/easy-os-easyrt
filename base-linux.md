@@ -172,5 +172,16 @@ enforced caps, no remote address-space map. Documented, not hidden.
   byte-for-byte → `BASE_LINUX_NET_PASS`. The microkernel gateway 10.0.2.2 maps to
   127.0.0.1 so real host services are reachable.
 
-* **Next**: desktop (virtio-gpu/input via DRM/evdev) and sqfs; then a full product
-  manifest that boots fs + net + desktop together under the real init.
+* **A8 (desktop)** `base_linux_desktop.sh` (in easy-os-servers) — the **REAL desktop
+  chain runs over host facilities**, booted by the REAL init from /etc/manifest (no
+  VM, no virtio, no DRM — a host framebuffer FILE is the display-sink stand-in).
+  `hostfb_rs` maps the shared framebuffer region, waits on the compositor's page-flip
+  notification, and "scans out" the composed frame to a host file — replacing the
+  virtio-gpu driver. The REAL `wayland_compositor_rs` + `wayland_client_rs` run
+  unmodified: init spawns hostfb (`framebuffer-rw`, `display-notif-recv`), the
+  compositor (`preset=compositor`) and the client (`preset=client`); the client
+  commits a surface, the compositor composites it (0xa001) and signals the display,
+  hostfb presents it (0xb802) → `BASE_LINUX_DESKTOP_PASS`.
+
+* **Next**: sqfs (read-only squashfs server over the host-file block driver); then a
+  single product manifest that boots fs + net + desktop together under the real init.
