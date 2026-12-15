@@ -1719,6 +1719,40 @@ impl SessionTable {
     pub fn live_count(&self) -> usize {
         self.sessions.iter().filter(|s| s.live).count()
     }
+
+    /// Dataspace-capable poll: like `poll`, but a request may carry a shared-buffer
+    /// capability (delivered with the call). The handler receives the request word,
+    /// the delivered buffer length (from the op word's low 32 bits) and the mapped
+    /// `SharedBuffer` (if a cap arrived). This is what a per-client FILE-SYSTEM
+    /// session needs: each client's data crosses as a capability on ITS endpoint,
+    /// and the handler can key per-session open-file state via `slot.state`.
+    /// Returns Some((index, op, arg)) served, or None.
+    pub fn poll_buf<F>(&mut self, mut handler: F) -> Option<(usize, u32, u32)>
+    where
+        F: FnMut(&mut SessionSlot, u32, u32, Option<SharedBuffer>) -> Option<u64>,
+    {
+        for i in 0..MAX_SESSIONS {
+            if !self.sessions[i].live { continue; }
+            let mut w = [0u64; 1];
+            if recvv_nb(self.sessions[i].ep, &mut w) == 0 { continue; }
+            let op = unpack_op(w[0]);
+            let arg = unpack_arg(w[0]);
+            if op == OP_CLOSE_SESSION {
+                self.sessions[i].live = false;
+                let _ = reply(0);
+                return Some((i, op, arg));
+            }
+            // A buffer capability, if delivered, becomes this request's dataspace.
+            let cap_slot = last_cap_slot();
+            let buf = if cap_slot >= 0 { recv_buffer(arg as usize) } else { None };
+            match handler(&mut self.sessions[i], op, arg, buf) {
+                Some(rep) => { let _ = reply(rep); }
+                None => { self.sessions[i].live = false; let _ = reply(0); }
+            }
+            return Some((i, op, arg));
+        }
+        None
+    }
 }
 
 // ---- vDSO-style clock page (READ-only, mapped at a fixed VA by the kernel) ----
