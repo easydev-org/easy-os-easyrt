@@ -59,6 +59,7 @@ const KVM_CREATE_VM: u64            = ioc(0, 0x01, 0);
 const KVM_GET_VCPU_MMAP_SIZE: u64   = ioc(0, 0x04, 0);
 const KVM_SET_USER_MEMORY_REGION: u64 = ioc(1, 0x46, 32); // _IOW
 const KVM_CREATE_VCPU: u64          = ioc(0, 0x41, 0);
+const KVM_CREATE_IRQCHIP: u64       = ioc(0, 0x60, 0);
 const KVM_GET_REGS: u64             = ioc(2, 0x81, 144);  // _IOR (18 u64)
 const KVM_SET_REGS: u64             = ioc(1, 0x82, 144);  // _IOW
 const KVM_GET_SREGS: u64            = ioc(2, 0x83, 312);  // _IOR (13*? -> see struct)
@@ -289,6 +290,7 @@ pub fn create() -> u64 {
         if kvm < 0 { return u64::MAX; }
         let vm = ioctl(kvm as u64, KVM_CREATE_VM, 0);
         if vm < 0 { return u64::MAX; }
+        let _ = ioctl(vm as u64, KVM_CREATE_IRQCHIP, 0); // in-kernel PIC/IOAPIC/PIT (kvm-path parity)
         let vcpu = ioctl(vm as u64, KVM_CREATE_VCPU, 0);
         if vcpu < 0 { return u64::MAX; }
         let sz = ioctl(kvm as u64, KVM_GET_VCPU_MMAP_SIZE, 0);
