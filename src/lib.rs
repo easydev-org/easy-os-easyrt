@@ -1067,6 +1067,38 @@ where
     }
 }
 
+/// Run a per-client SESSION server loop until it has no live sessions and no
+/// OPENs pending. This is the single blessed entrypoint for a component that
+/// wants Genode-style per-client sessions: pass the service's OPEN endpoint and a
+/// handler `(session, op, arg, maybe_buffer) -> Option<reply>`; each client that
+/// OPENs gets its own endpoint + `slot.state`; dataspace requests carry their
+/// buffer to the handler. Returns when every session is closed/stopped.
+///
+/// Use this instead of the fixed-endpoint `serve*` loops when the service keeps
+/// PER-CLIENT state (open files, connection state, per-client quotas). For a
+/// stateless request/reply service (e.g. the read-only fs dataspace protocol), the
+/// plain `serve_caps` loop is simpler and equally concurrent-safe.
+pub fn serve_session<F>(open_ep: u64, mut handler: F) -> !
+where
+    F: FnMut(&mut SessionSlot, u32, u32, Option<SharedBuffer>) -> Option<u64>,
+{
+    let mut table = SessionTable::new(open_ep);
+    loop {
+        // Accept any pending OPENs (clients joining).
+        while table.accept().is_some() {}
+        // Serve one pending request if any.
+        let served = table.poll_buf(&mut handler);
+        if served.is_none() {
+            // Nothing pending this pass: if no live sessions remain, we're done.
+            if table.live_count() == 0 {
+                exit(0);
+            }
+            // Yield/block briefly so other tasks run (and OPENs can arrive).
+            sleep(1);
+        }
+    }
+}
+
 /// Cap-aware mixed serve loop. Like serve_mixed but the handler also receives the
 /// delivered input capability slot (or -1) and can return an output capability
 /// slot (or -1) to transfer back with the reply. `capn(op,words,out,in_cap)->Option<(out_len, out_cap)>`
