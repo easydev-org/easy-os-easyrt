@@ -1029,44 +1029,6 @@ impl Session {
     }
 }
 
-/// Server-side serve loop helper. `req_ep` is the endpoint the server receives
-/// requests on; `reply_ep` is the endpoint it sends replies to. `handler` maps
-/// (op, arg) to a reply word. Runs until `handler` returns `None`.
-pub fn serve<F>(req_ep: u64, reply_ep: u64, mut handler: F) -> !
-where
-    F: FnMut(u32, u32) -> Option<u64>,
-{
-    loop {
-        let req = recv(req_ep);
-        match handler(unpack_op(req), unpack_arg(req)) {
-            Some(rep) => send(reply_ep, rep),
-            None => exit(0),
-        }
-    }
-}
-
-/// Multi-word serve loop: receives up to MSG_WORDS request words (word[0]=opcode),
-/// calls `handler(op, req_words, out_words) -> Option<out_len>`; if Some(n) sends
-/// out_words[..n] back. This is the server side of `rpc_v`.
-pub fn serve_v<F>(req_ep: u64, reply_ep: u64, mut handler: F) -> !
-where
-    F: FnMut(u32, &[u64], &mut [u64]) -> Option<usize>,
-{
-    loop {
-        let mut inw = [0u64; MSG_WORDS];
-        let n = recvv(req_ep, &mut inw);
-        if n == 0 {
-            exit(0);
-        }
-        let op = inw[0] as u32;
-        let mut outw = [0u64; MSG_WORDS];
-        match handler(op, &inw[1..n], &mut outw) {
-            Some(outn) => sendv(reply_ep, &outw[..outn]),
-            None => exit(0),
-        }
-    }
-}
-
 /// Run a per-client SESSION server loop until it has no live sessions and no
 /// OPENs pending. This is the single blessed entrypoint for a component that
 /// wants Genode-style per-client sessions: pass the service's OPEN endpoint and a
@@ -1101,83 +1063,144 @@ where
 /// delivered input capability slot (or -1) and can return an output capability
 /// slot (or -1) to transfer back with the reply. `capn(op,words,out,in_cap)->Option<(out_len, out_cap)>`
 /// handles multi-word/cap requests; `narrow` handles single-word ones.
-pub fn serve_caps<FN, FC>(req_ep: u64, reply_ep: u64, mut narrow: FN, mut capn: FC) -> !
+pub fn serve_caps<FN, FC>(req_ep: u64, reply_ep: u64, narrow: FN, capn: FC) -> !
 where
     FN: FnMut(u32, u32) -> Option<u64>,
     FC: FnMut(u32, &[u64], &mut [u64], i64) -> Option<(usize, i64)>,
 {
+    // Unified core: forward to the single Server transport.
+    serve_server(req_ep, reply_ep, FnServer { narrow, wide: capn })
+}
+
+// ---- Unified Server abstraction ---------------------------------------------
+//
+// One trait, one handler shape, one runtime — replacing the fragmented
+// serve/serve_v/serve_caps/serve_mixed/serve_session entrypoints. A component
+// implements `Server::handle(&mut self, req) -> Action`; the SDK owns the receive
+// loop and the reply, so the component never touches raw endpoints or reply caps.
+//
+// The SAME trait is exposed over two transports:
+//   * fixed endpoint      -> serve_server(req_ep, reply_ep, srv)
+//   * per-client sessions -> serve_server_session(open_ep, srv)
+// so a service is written once (e.g. calc, fs) and mounted either way.
+
+/// A decoded request handed to a `Server`. `data` is the caller's dataspace when
+/// the request carried a shared-buffer capability (zero-copy bulk transfer).
+pub struct Request<'a> {
+    pub session: usize,
+    pub op: u32,
+    pub arg: u32,
+    pub data: Option<SharedBuffer>,
+    pub words: &'a [u64],
+}
+
+/// What a `Server` wants the runtime to do after handling a request.
+pub enum Action {
+    Reply(u64),
+    Stop,
+}
+
+/// The single service abstraction. Implement `handle`; the SDK runs the loop.
+pub trait Server {
+    fn handle(&mut self, req: Request) -> Action;
+}
+
+/// Run a `Server` over a FIXED request/reply endpoint pair. All callers share one
+/// endpoint; replies use the one-shot Call binding, so concurrent Callers are
+/// still demultiplexed. A request is `[op, word1.., buflen]` when it carries a
+/// buffer cap, else `[op, arg]`.
+pub fn serve_server<S: Server>(req_ep: u64, reply_ep: u64, mut srv: S) -> ! {
+    let _ = reply_ep; // replies ride the one-shot binding (seL4); kept for API parity
     loop {
         let mut inw = [0u64; MSG_WORDS];
         let n = recvv(req_ep, &mut inw);
-        if n == 0 {
-            exit(0);
-        }
-        let in_cap = last_cap_slot();
-        if n == 1 && in_cap < 0 {
-            let w = inw[0];
-            match narrow(unpack_op(w), unpack_arg(w)) {
-                Some(rep) => send(reply_ep, rep),
-                None => exit(0),
-            }
+        if n == 0 { exit(0); }
+        let op = inw[0] as u32;
+        let cap_slot = last_cap_slot();
+        let (data, arg, end) = if cap_slot >= 0 {
+            let buflen = inw[n - 1] as u32;
+            (recv_buffer(buflen as usize), buflen, n.saturating_sub(1))
         } else {
-            let mut outw = [0u64; MSG_WORDS];
-            match capn(inw[0] as u32, &inw[1..n], &mut outw, in_cap) {
-                Some((outn, out_cap)) => {
-                    if out_cap >= 0 {
-                        send_cap_n(reply_ep, &outw[..outn], out_cap as usize);
-                    } else {
-                        sendv(reply_ep, &outw[..outn]);
-                    }
-                }
-                None => exit(0),
-            }
+            (None, if n >= 2 { inw[1] as u32 } else { 0 }, n)
+        };
+        let words: &[u64] = if end > 2 { &inw[2..end] } else { &[] };
+        match srv.handle(Request { session: 0, op, arg, data, words }) {
+            Action::Reply(rep) => { let _ = reply(rep); }
+            Action::Stop => exit(0),
         }
     }
 }
 
-/// Send `words` and transfer the capability in `cap_slot` (reply carrying a cap
-/// plus words). Word[0..] are the words; the cap is attached.
-pub fn send_cap_n(ep: u64, words: &[u64], cap_slot: usize) {
-    // SEND_CAPS carries word[0] + caps; for multi-word we send words[0] and the
-    // cap. The count travels in r10 (4th arg).
-    let w = words.first().copied().unwrap_or(0);
-    let slots = [cap_slot as u64];
-    unsafe { sys::raw4(sys::SEND_CAPS, ep, w, slots.as_ptr() as u64, 1) };
+/// Run a `Server` as a PER-CLIENT SESSION server on `open_ep`.
+pub fn serve_server_session<S: Server>(open_ep: u64, mut srv: S) -> ! {
+    let mut table = SessionTable::new(open_ep);
+    loop {
+        while table.accept().is_some() {}
+        let mut served = false;
+        for i in 0..MAX_SESSIONS {
+            if !table.sessions[i].live { continue; }
+            let mut w = [0u64; MSG_WORDS];
+            let n = recvv_nb(table.sessions[i].ep, &mut w);
+            if n == 0 { continue; }
+            let op = w[0] as u32;
+            if op == OP_CLOSE_SESSION {
+                table.sessions[i].live = false;
+                let _ = reply(0);
+                served = true;
+                break;
+            }
+            let cap_slot = last_cap_slot();
+            let (data, arg, end) = if cap_slot >= 0 {
+                let buflen = w[n - 1] as u32;
+                (recv_buffer(buflen as usize), buflen, n.saturating_sub(1))
+            } else {
+                (None, if n >= 2 { w[1] as u32 } else { 0 }, n)
+            };
+            let words: &[u64] = if end > 2 { &w[2..end] } else { &[] };
+            match srv.handle(Request { session: i, op, arg, data, words }) {
+                Action::Reply(rep) => { let _ = reply(rep); }
+                Action::Stop => { table.sessions[i].live = false; let _ = reply(0); }
+            }
+            served = true;
+            break;
+        }
+        if !served { sleep(1); }
+    }
 }
-/// Mixed-serve helper: handles both single-word (narrow) and multi-word (wide)
-/// requests. `narrow(op,arg)->Option<u64>` and `wide(op,words,out)->Option<len>`
-/// are the generated `dispatch`/`dispatch_v`. A single-word request's reply is a
-/// single word; a multi-word request's reply is a word stream.
-pub fn serve_mixed<FN, FW>(req_ep: u64, reply_ep: u64, mut narrow: FN, mut wide: FW) -> !
+
+/// Blanket `Server` impl for a `(narrow, cap/wide)` closure pair — lets an
+/// existing `serve_caps`-style handler run through the unified `Server` core
+/// unchanged. `narrow(op,arg)` handles single-word requests; `wide(op,words,out,
+/// in_cap)` handles multi-word/data requests and may return an output cap slot.
+pub struct FnServer<FN, FC> {
+    pub narrow: FN,
+    pub wide: FC,
+}
+impl<FN, FC> Server for FnServer<FN, FC>
 where
     FN: FnMut(u32, u32) -> Option<u64>,
-    FW: FnMut(u32, &[u64], &mut [u64]) -> Option<usize>,
+    FC: FnMut(u32, &[u64], &mut [u64], i64) -> Option<(usize, i64)>,
 {
-    loop {
-        let mut inw = [0u64; MSG_WORDS];
-        // Receive with a word cap of 1 to get just the opcode+arg for narrow, but
-        // we don't know the size ahead of time. recvv returns up to MSG_WORDS; a
-        // narrow sender put 1 word (op+arg packed), a wide sender put >=2.
-        let n = recvv(req_ep, &mut inw);
-        if n == 0 {
-            exit(0);
+    fn handle(&mut self, req: Request) -> Action {
+        // Single-word, no-dataspace -> narrow dispatch.
+        if req.data.is_none() && req.words.is_empty() {
+            return match (self.narrow)(req.op, req.arg) {
+                Some(r) => Action::Reply(r),
+                None => Action::Stop,
+            };
         }
-        // Narrow requests arrive as ONE word: op in high 32, arg in low 32.
-        // Wide requests arrive as >=2 words: word[0]=op, word[1..]=payload.
-        if n == 1 {
-            let w = inw[0];
-            if let Some(rep) = narrow(unpack_op(w), unpack_arg(w)) {
-                send(reply_ep, rep);
-            } else {
-                exit(0);
-            }
-        } else {
-            let mut outw = [0u64; MSG_WORDS];
-            if let Some(outn) = wide(inw[0] as u32, &inw[1..n], &mut outw) {
-                sendv(reply_ep, &outw[..outn]);
-            } else {
-                exit(0);
-            }
+        // Multi-word / dataspace -> wide dispatch. (Output-cap transfer is not used
+        // by the unified core; capability-returning methods keep their own loop.)
+        let mut inw = [0u64; MSG_WORDS];
+        inw[0] = req.op as u64;
+        let mut k = 1usize;
+        for &w in req.words.iter() { if k < MSG_WORDS { inw[k] = w; k += 1; } }
+        if req.data.is_some() { inw[k] = req.arg as u64; k += 1; }
+        let in_cap = if req.data.is_some() { 0 } else { -1 };
+        let mut outw = [0u64; MSG_WORDS];
+        match (self.wide)(req.op, &inw[1..k], &mut outw, in_cap) {
+            Some((n, _cap)) => Action::Reply(if n >= 1 { outw[0] } else { 0 }),
+            None => Action::Stop,
         }
     }
 }
