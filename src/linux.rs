@@ -47,6 +47,7 @@ const SYS_EVENTFD2: u64 = 290;
 const SYS_MEMFD_CREATE: u64 = 319;
 const SYS_FORK: u64 = 57;      // A2: spawn a child process (shares the fd table)
 const SYS_WAIT4: u64 = 61;     // A2: wait for a child, get its exit status
+const SYS_KILL: u64 = 62;      // A7: liveness probe (kill(pid,0)) for task_alive
 const SYS_DUP2: u64 = 33;      // A2: pin an inherited fd to a fixed number across exec
 const SYS_EXECVEAT: u64 = 322; // A3: execute a memfd-resident ELF image (spawn)
 const SYS_AT_EMPTY_PATH: u64 = 0x1000;
@@ -110,6 +111,13 @@ static mut OBJ: [Obj; MAX_OBJ] = [Obj { kind: K_FREE, a: 0, len: 0 }; MAX_OBJ];
 /// The fd the last RECV/RECVV consumed a message on — the reply target for the
 /// server side of a Session (the analogue of the kernel's one-shot reply binding).
 static mut LAST_RECV_FD: u64 = 0;
+/// The fd a session server's `reply()` must target: the fd of the most recent
+/// MULTI-WORD receive (recvv/recvv_nb = the session call). The kernel uses a
+/// one-shot reply capability bound to the CALL, immune to intervening recvs; here
+/// a block-driver I/O inside the handler does single-word `recv(blk_reply)`, which
+/// must NOT steal the reply target. So reply() uses PENDING_REPLY (set only by the
+/// multi-word session receive), falling back to LAST_RECV_FD for single-word calls.
+static mut PENDING_REPLY: u64 = 0;
 /// Slot of the object created from a capability received with the last message,
 /// or -1 if the message carried none. Read by `cap_last_slot()`.
 static mut LAST_CAP_SLOT: i64 = -1;
@@ -202,7 +210,9 @@ unsafe fn write_str(s: &[u8]) { write_fd(1, s.as_ptr(), s.len() as u64); }
 pub unsafe fn dbg(tag: u64, a: u64, b: u64) {
     let mut buf = [0u8; 64];
     let mut n = 0usize;
-    put_str(&mut buf, &mut n, b"T");
+    put_str(&mut buf, &mut n, b"P");
+    put_dec(&mut buf, &mut n, sc1(SYS_GETTID, 0) as u64);
+    put_str(&mut buf, &mut n, b" T");
     put_dec(&mut buf, &mut n, tag);
     put_str(&mut buf, &mut n, b" ");
     put_dec(&mut buf, &mut n, a);
@@ -276,6 +286,12 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
         // TASK_START(pid): release a suspended child. Returns 1 (was suspended).
         S::TASK_START => if release_child(a) { 1 } else { 0 },
         S::WAIT => wait_child(a as isize) as u64,
+        // TASK_ALIVE(pid) -> 1 if alive else 0 (kill(pid,0) == 0 iff the proc exists
+        // and is signalable). TASK_STATE -> 1 (alive) / 3 (dead). This is what a
+        // session server's reap_dead() uses to drop dead clients — without it every
+        // freshly opened session is wrongly reaped before it is ever served.
+        S::TASK_ALIVE => if sc1(SYS_KILL, a) == 0 { 1 } else { 0 },
+        S::TASK_STATE => if sc1(SYS_KILL, a) == 0 { 1 } else { 3 },
 
         // ---- objects ----
         S::OBJ_CREATE => match a {
@@ -309,7 +325,6 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
             }
             _ => u64::MAX,
         },
-        S::CAP_OBJID => obj_get(a).map(|o| o.a).unwrap_or(u64::MAX),
 
         // ---- name-based capabilities (endpoint_named / cap_slot_named) ----
         // CAP_COPY_NAMED(src_slot, target, rights|hash<<32): tag the capability at
@@ -359,6 +374,7 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
             }
             u64::MAX
         }
+        S::CAP_OBJID => obj_get(a).map(|o| o.a).unwrap_or(u64::MAX),
         S::CAP_LAST => {
             // The object slot that received a capability with the last RECV/RECVV,
             // or -1 if none. Set by recv_capture() when an SCM_RIGHTS fd arrived.
@@ -414,9 +430,10 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
             }
         }
         S::REGION_MAP => {
-            // mmap the region's memfd into THIS process; cache the VA in obj.a.
-            let o = match obj_get(a) { Some(o) => o, None => return u64::MAX };
-            if o.kind != K_REGION { return u64::MAX; }
+            // mmap the region's memfd into THIS process. Accept both region- and
+            // page-backed objects (a received memfd buffer may be adopted as either).
+            let o = match obj_get(a) { Some(o) => o, None => { dbg(6, a, 777); return u64::MAX; } };
+            if o.kind != K_REGION && o.kind != K_PAGE { dbg(6, a, o.kind); return u64::MAX; }
             let va = sc6(SYS_MMAP, 0, o.len, PROT_RW, MAP_SHARED, o.a, 0);
             if va < 0 { u64::MAX } else { va as u64 }
         }
@@ -472,6 +489,7 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
                 0
             } else {
                 LAST_RECV_FD = a;
+                PENDING_REPLY = a;
                 LAST_CAP_SLOT = adopt_recv_fd(got);
                 (r as u64) / 8
             }
@@ -515,12 +533,30 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
             let _ = d.reply_ep;
             LAST_CALL_STATUS = 0;
             let nbytes = d.in_nwords * 8;
-            if write_fd(send_fd, d.in_words as *const u8, nbytes) != nbytes as i64 {
+            // Transfer the FIRST input cap (the fs dataspace buffer) with the call,
+            // via SCM_RIGHTS — this is what makes call_buffer/SOP_READ/WRITE work: the
+            // server receives the shared buffer as a capability it maps.
+            let mut xfd: i64 = -1;
+            if d.in_ncaps > 0 && d.in_caps != 0 {
+                let cs = *(d.in_caps as *const u64) as usize;
+                match obj_get(cs as u64) { Some(o) => { xfd = o.a as i64; }, None => { } }
+            }
+            let r2 = sendmsg_fd(send_fd, xfd, d.in_words as *const u8, nbytes as usize);
+            if r2 != nbytes as i64 {
                 LAST_CALL_STATUS = 1;
                 return u64::MAX;
             }
             let max = d.out_nwords * 8;
-            let r = read_fd(send_fd, d.out_words as *mut u8, max);
+            let mut got: i64 = -1;
+            let r = recvmsg_fd(send_fd, d.out_words as *mut u8, max as usize, &mut got, false);
+            if got >= 0 {
+                if d.out_ncaps > 0 && d.out_caps != 0 {
+                    let slot = adopt_recv_fd(got);
+                    *(d.out_caps as *mut u64) = if slot >= 0 { slot as u64 } else { 0 };
+                } else {
+                    sc1(SYS_CLOSE, got as u64);
+                }
+            }
             if r < 0 {
                 LAST_CALL_STATUS = 1;
                 0
@@ -530,8 +566,10 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
         }
         S::CALL_STATUS => LAST_CALL_STATUS as u64,
         S::REPLY => {
-            // Reply to whoever we last received from (one-shot binding analogue).
-            let fd = LAST_RECV_FD;
+            // Reply to the session caller. Prefer the fd of the last MULTI-WORD
+            // receive (the session call); intervening block-driver single-word recvs
+            // must not redirect it. Fall back to LAST_RECV_FD for single-word calls.
+            let fd = if PENDING_REPLY != 0 { PENDING_REPLY } else { LAST_RECV_FD };
             if fd != 0 && write_fd(fd, (&a as *const u64) as *const u8, 8) == 8 { 0 } else { u64::MAX }
         }
 
@@ -664,13 +702,17 @@ unsafe fn recvmsg_fd(sock: u64, buf: *mut u8, max: usize, got_fd: &mut i64, dont
     *got_fd = -1;
     let mut iov = IoVec { base: buf as u64, len: max as u64 };
     let mut cbuf = [0u8; 32];
+    // NOTE: MSG_DONTWAIT is the recvmsg SYSCALL FLAGS argument (3rd), NOT
+    // msghdr.msg_flags (an output field). Passing it in msg_flags leaves the call
+    // BLOCKING — which deadlocked a server's non-blocking recvv_nb poll loop.
     let mut mh = MsgHdr {
         name: 0, namelen: 0, _pad0: 0,
         iov: (&mut iov) as *mut IoVec as u64, iovlen: 1,
         control: cbuf.as_mut_ptr() as u64, controllen: 32,
-        flags: if dontwait { 0x40 } else { 0 }, _pad1: 0,
+        flags: 0, _pad1: 0,
     };
-    let r = sc6(SYS_RECVMSG, sock, (&mut mh) as *mut MsgHdr as u64, 0, 0, 0, 0);
+    let sysflags: u64 = if dontwait { 0x40 } else { 0 }; // MSG_DONTWAIT vs 0
+    let r = sc6(SYS_RECVMSG, sock, (&mut mh) as *mut MsgHdr as u64, sysflags, 0, 0, 0);
     if r > 0 && mh.controllen >= 24 {
         *got_fd = *(cbuf.as_ptr().add(16) as *const i32) as i64;
     }
@@ -686,7 +728,19 @@ const CTRL_OP_GO: u64 = 1;
 /// none). Other fd kinds would be added here when a protocol transfers them.
 unsafe fn adopt_recv_fd(got: i64) -> i64 {
     if got < 0 { return -1; }
-    match obj_alloc(K_ENDPOINT, got as u64, 0) {
+    // Infer the kind from the file mode: a SOCKET/FIFO is an Endpoint (session-OPEN
+    // handshake); anything else (memfd) is a SharedRegion holding a dataspace buffer
+    // — the fs RPC passes the client's buffer this way, and the server maps it with
+    // region_map(). Size it from the memfd so region_map can mmap it correctly.
+    let mut st = [0u8; 144];
+    let fst = sc6(SYS_FSTAT, got as u64, st.as_mut_ptr() as u64, 0, 0, 0, 0);
+    let mode = u32::from_le_bytes([st[24], st[25], st[26], st[27]]);
+    let kind = if fst == 0 {
+        let fmt = mode & 0o170000;
+        if fmt == 0o140000 || fmt == 0o010000 { K_ENDPOINT } else { K_REGION }
+    } else { K_ENDPOINT };
+    let len = if kind == K_REGION { region_len(got as u64).max(4096) } else { 0 };
+    match obj_alloc(kind, got as u64, len) {
         Some(s) => s as i64,
         None => { sc1(SYS_CLOSE, got as u64); -1 }
     }
