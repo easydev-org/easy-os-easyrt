@@ -754,31 +754,13 @@ pub fn dup_to(fd: u64, target: u64) -> bool {
 // SLOT NUMBER IS ENCODED IN THE FD RANGE, and the child rebuilds its table from
 // the inherited fds at startup (`adopt()`), called by `easy_entry!`.
 //
-//   endpoint slot s -> fd ENDPOINT_FD_BASE + s
-//   page     slot s -> fd PAGE_FD_BASE     + s
-//   notif    slot s -> fd NOTIF_FD_BASE    + s
-//   region   slot s -> fd REGION_FD_BASE   + s
-//
-// This keeps slot identities stable across the exec, so a service written against
-// `cap_slot_named`/`endpoint_named` keeps working — the Linux capability is just
-// an fd at a predictable number.
+// A held child pins each capability to fd HOLD_FD_BASE + <slot> and, at GO time,
+// serialises its exact object+name tables into NAMES_FD. `adopt()` (called by
+// `easy_entry!` on startup) rebuilds them, so `cap_slot_named`/`endpoint_named`
+// keep working — the Linux capability is just an fd, addressed by the slot the
+// child was told about.
 
-const ENDPOINT_FD_BASE: u64 = 0x100; // 256
-const PAGE_FD_BASE: u64 = 0x300;     // 768
-const NOTIF_FD_BASE: u64 = 0x500;    // 1280
-const REGION_FD_BASE: u64 = 0x700;   // 1792
-const NAMES_FD: u64 = 0x900;         // serialized name table for an exec'd child
-const ADOPT_SCAN: u64 = 96;          // slots scanned per kind at startup
-
-fn slot_fd(kind: u64, slot: usize) -> u64 {
-    match kind {
-        K_ENDPOINT => ENDPOINT_FD_BASE + slot as u64,
-        K_PAGE => PAGE_FD_BASE + slot as u64,
-        K_NOTIF => NOTIF_FD_BASE + slot as u64,
-        K_REGION => REGION_FD_BASE + slot as u64,
-        _ => 0,
-    }
-}
+const NAMES_FD: u64 = 0x900;         // serialized object+name table for an exec'd child
 
 /// Rebuild the object + name tables from the inherited NAMES_FD record written by
 /// child_hold. Format: [n_obj] n_obj*(tag, slot) [n_name] n_name*(tag, hash, slot).
@@ -846,75 +828,29 @@ unsafe fn image_memfd(image: &[u8]) -> Option<u64> {
     Some(fd)
 }
 
-/// Spawn a separate easyos ELF `image`, pinning every current capability fd into
-/// its fixed slot range so the child can `adopt()` them. Returns the child pid.
-/// `argv0` is passed as argv[0]. This is base-linux's faithful `spawn`.
+/// Spawn `image` and run it immediately (the simple A3 form). A thin wrapper over
+/// `spawn_suspended`, but it first GRANTS every capability the parent currently
+/// holds to the child — reproducing `fork`'s fd-table inheritance that the direct
+/// A3 path relied on — preserving names, then releases it. One serialization
+/// format (the child_hold/adopt contract) for both `spawn` and `spawn_suspended`.
 pub fn spawn_image(image: &[u8]) -> Option<isize> {
+    let pid = spawn_suspended(image)?;
     unsafe {
-        let mfd = image_memfd(image)?;
-        let pid = sc1(SYS_FORK, 0);
-        if pid < 0 { sc1(SYS_CLOSE, mfd); return None; }
-        if pid == 0 {
-            // Child: pin caps to their fixed fd numbers, then exec the image.
-            pin_caps_for_exec();
-            // argv/envp MUST be valid NULL-terminated arrays (NULL argv = EFAULT on
-            // modern kernels). A one-element {NULL} array is the minimal valid form.
-            let argv: [u64; 1] = [0];
-            let envp: [u64; 1] = [0];
-            // Prefer AT_EMPTY_PATH (no path needed). Some sandboxes (gVisor/seccomp)
-            // reject it with EFAULT; fall through to exec via /proc/self/fd/<mfd>.
-            sc6(SYS_EXECVEAT, mfd, 0, argv.as_ptr() as u64, envp.as_ptr() as u64, SYS_AT_EMPTY_PATH, 0);
-            let mut path = [0u8; 32];
-            let pre = b"/proc/self/fd/";
-            let mut pl = 0usize;
-            while pl < pre.len() { path[pl] = pre[pl]; pl += 1; }
-            let mut digs = [0u8; 20];
-            let mut dn = 0usize;
-            let mut v = mfd;
-            if v == 0 { digs[0] = b'0'; dn = 1; }
-            while v > 0 { digs[dn] = b'0' + (v % 10) as u8; dn += 1; v /= 10; }
-            while dn > 0 { dn -= 1; path[pl] = digs[dn]; pl += 1; }
-            path[pl] = 0;
-            sc6(59 /*execve*/, path.as_ptr() as u64, argv.as_ptr() as u64, envp.as_ptr() as u64, 0, 0, 0);
-            sc1(SYS_EXIT_GROUP, 127); // exec failed
-            loop {}
+        // Inherit ALL parent caps (fork-like), including their names.
+        for s in 0..MAX_OBJ {
+            if OBJ[s].kind == K_FREE { continue; }
+            // Name hash for this slot, if any.
+            let mut hash = 0u64;
+            let mut i = 0usize;
+            while i < NNAMES {
+                if NAMES[i].slot == s as u64 { hash = NAMES[i].hash; break; }
+                i += 1;
+            }
+            grant_hash(pid, s, hash);
         }
-        sc1(SYS_CLOSE, mfd);
-        Some(pid as isize)
     }
-}
-
-/// Pin every current capability fd to its fixed slot fd number, and serialise the
-/// name table into NAMES_FD. Called in the child right before execveat. Dup2
-/// preserves the fd across exec, so the child's adopt() finds both.
-unsafe fn pin_caps_for_exec() {
-    for s in 0..MAX_OBJ {
-        let o = OBJ[s];
-        if o.kind == K_FREE { continue; }
-        let target = slot_fd(o.kind, s);
-        if target != 0 && o.a != target { sc3(SYS_DUP2, o.a, target, 0); }
-    }
-    // Serialize the name table into a memfd pinned at NAMES_FD.
-    let name = b"easy-names\0";
-    let fd = sc3(SYS_MEMFD_CREATE, name.as_ptr() as u64, 0x1, 0);
-    if fd >= 0 {
-        let fd = fd as u64;
-        let mut buf = [0u64; 1 + MAX_NAMES * 3];
-        buf[0] = NNAMES as u64;
-        let mut i = 0usize;
-        while i < NNAMES {
-            buf[1 + i * 3] = NAMES[i].kind;
-            buf[1 + i * 3 + 1] = NAMES[i].hash;
-            buf[1 + i * 3 + 2] = NAMES[i].slot;
-            i += 1;
-        }
-        let bytes = (1 + NNAMES * 3) * 8;
-        write_fd(fd, buf.as_ptr() as *const u8, bytes as u64);
-        // Seek back to 0 for the reader.
-        sc3(8 /*lseek*/, fd, 0, 0 /*SEEK_SET*/);
-        sc3(SYS_DUP2, fd, NAMES_FD, 0);
-        sc3(8, NAMES_FD, 0, 0);
-    }
+    release_child(pid);
+    Some(pid as isize)
 }
 
 /// Spawn `image` as a child that will own EXACTLY the "session" wiring: one
