@@ -476,7 +476,7 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
                 va as u64
             }
         }
-        S::REGION_PHYS => obj_get(a).map(|o| o.a).unwrap_or(0)
+        S::REGION_PHYS => obj_get(a).map(|o| o.a).unwrap_or(0),
         S::REGION_PAGES => obj_get(a).map(|o| o.len / 4096).unwrap_or(0),
         S::REGION_FRAME => 0, // no physical addresses in base-linux (no DMA)
 
