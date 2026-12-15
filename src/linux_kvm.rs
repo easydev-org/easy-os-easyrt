@@ -666,6 +666,10 @@ pub fn run(slot: u64) -> u64 {
             if ioctl(v.vcpu_fd as u64, KVM_GET_SREGS, &mut s as *mut _ as u64) < 0 { return u64::MAX; }
             apply_shadow_sregs(v, &mut s);
             set_xcr0(v.vcpu_fd as u64);
+            // Pre-seed EFER with LME|LMA (like the working kvm setup_long_mode) so the guest's
+            // "rdmsr EFER; bts LME; wrmsr" is an idempotent write KVM accepts (writing LME from 0
+            // in this nested setup faults). 0xc0000080 = IA32_EFER.
+            let _ = kvm_set_msr(v.vcpu_fd as u64, 0xc000_0080, 0x500);
             // Enter exactly like the proven ehyp-kvm setup_long_mode: identity page tables at
             // 0x9000 (Firecracker layout) and CR3=0x9000, so the bzImage decompressor/startup_64
             // sees the same initial paging the working kvm path provides.
