@@ -166,6 +166,20 @@ unsafe fn arch_fork() -> i64 {
 unsafe fn write_fd(fd: u64, buf: *const u8, len: u64) -> i64 { sc3(SYS_WRITE, fd, buf as u64, len) }
 unsafe fn read_fd(fd: u64, buf: *mut u8, len: u64) -> i64 { sc3(SYS_READ, fd, buf as u64, len) }
 
+/// poll(2) a single fd for POLLIN up to `timeout_ms` (returns true if readable or
+/// errored/hup, false only on timeout). Used to give CALL_TIMEOUT a real deadline.
+unsafe fn poll_readable(fd: u64, timeout_ms: i64) -> bool {
+    // struct pollfd { int fd; short events; short revents; }
+    #[repr(C)]
+    struct PollFd { fd: i32, events: i16, revents: i16 }
+    let mut p = PollFd { fd: fd as i32, events: 0x0001 /*POLLIN*/, revents: 0 };
+    // struct timespec { i64 tv_sec; i64 tv_nsec; } is NOT what poll takes; poll takes
+    // an int milliseconds timeout. Signature: ppoll? No — SYS_POLL is poll(fds,nfds,ms).
+    let r = sc3(SYS_POLL, (&mut p) as *mut PollFd as u64, 1, timeout_ms as u64);
+    // r>0 => one fd ready (readable or HUP => read returns EOF/0); r==0 => timeout.
+    r > 0
+}
+
 // ---- The emulated object table ---------------------------------------------
 // The kernel hands out capability *slots* (small indices); `cap_objid(slot)`
 // yields the object identity. In Linux an object identity IS a file descriptor.
@@ -367,7 +381,10 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
         // session server's reap_dead() uses to drop dead clients — without it every
         // freshly opened session is wrongly reaped before it is ever served.
         S::TASK_ALIVE => if sc1(SYS_KILL, a) == 0 { 1 } else { 0 },
+        // raw state: alive=>1 (runnable), not alive=>3 (dead). (Faulted=4 needs a
+        // kernel fault channel base-linux lacks; resilience stays microkernel-only.)
         S::TASK_STATE => if sc1(SYS_KILL, a) == 0 { 1 } else { 3 },
+        S::TASK_KILL => { let _ = sc1(SYS_KILL, a); 1 }
 
         // ---- objects ----
         S::OBJ_CREATE => match a {
@@ -608,17 +625,28 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
         S::CALL | S::CALL_TIMEOUT => {
             let send_fd = a;
             let _ = b; // reply_ep: same duplex channel
+            // d = deadline ticks (only CALL_TIMEOUT passes it; plain CALL passes 0).
+            let deadline_ticks = d;
             LAST_CALL_STATUS = 0;
             if write_fd(send_fd, (&c as *const u64) as *const u8, 8) != 8 {
                 LAST_CALL_STATUS = 1; // peer died
                 return u64::MAX;
+            }
+            // CALL_TIMEOUT with a positive deadline: poll first so a wedged/absent
+            // server yields CALL_TIMEOUT(2), not an eternal block.
+            if deadline_ticks > 0 {
+                // 1 tick == 1 ms in base-linux.
+                if !poll_readable(send_fd, deadline_ticks as i64) {
+                    LAST_CALL_STATUS = 2; // CALL_TIMEOUT
+                    return u64::MAX;
+                }
             }
             let mut w = [0u64; 1];
             let r = read_fd(send_fd, w.as_mut_ptr() as *mut u8, 8);
             if r == 8 {
                 w[0]
             } else {
-                LAST_CALL_STATUS = 1;
+                LAST_CALL_STATUS = 1; // peer died (EOF)
                 u64::MAX
             }
         }
