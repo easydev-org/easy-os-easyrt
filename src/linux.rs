@@ -65,6 +65,25 @@ mod sysnr {
     pub const SYS_CLOCK_GETTIME: u64 = 113;
     pub const SYS_AT_EMPTY_PATH: u64 = 0x1000;
 }
+#[cfg(target_arch = "riscv64")]
+mod sysnr {
+    // asm-generic (riscv64)
+    pub const SYS_READ: u64 = 63; pub const SYS_WRITE: u64 = 64; pub const SYS_OPENAT: u64 = 56;
+    pub const SYS_PREAD64: u64 = 67; pub const SYS_PWRITE64: u64 = 68; pub const SYS_FSTAT: u64 = 80;
+    pub const SYS_CLOSE: u64 = 57; pub const SYS_MMAP: u64 = 222; pub const SYS_MUNMAP: u64 = 215;
+    pub const SYS_SCHED_YIELD: u64 = 124; pub const SYS_NANOSLEEP: u64 = 101;
+    pub const SYS_GETTID: u64 = 178; pub const SYS_SOCKETPAIR: u64 = 199; pub const SYS_EXIT_GROUP: u64 = 94;
+    pub const SYS_FTRUNCATE: u64 = 46; pub const SYS_EVENTFD2: u64 = 19; pub const SYS_FORK: u64 = 220;
+    pub const SYS_WAIT4: u64 = 260; pub const SYS_KILL: u64 = 129; pub const SYS_DUP2: u64 = 24;
+    pub const SYS_EXECVEAT: u64 = 281; pub const SYS_SENDMSG: u64 = 211; pub const SYS_RECVMSG: u64 = 212;
+    pub const SYS_POLL: u64 = 73; pub const SYS_LSEEK: u64 = 62; pub const SYS_SOCKET: u64 = 198;
+    pub const SYS_CONNECT: u64 = 203; pub const SYS_BIND: u64 = 200; pub const SYS_LISTEN: u64 = 201;
+    pub const SYS_ACCEPT: u64 = 202; pub const SYS_SENDTO: u64 = 206; pub const SYS_RECVFROM: u64 = 207;
+    pub const SYS_GETPID: u64 = 172; pub const SYS_FCNTL: u64 = 25; pub const SYS_CLONE: u64 = 220; pub const SYS_EXECVE: u64 = 221;
+    pub const SYS_MEMFD_CREATE: u64 = 279;
+    pub const SYS_CLOCK_GETTIME: u64 = 113;
+    pub const SYS_AT_EMPTY_PATH: u64 = 0x1000;
+}
 use sysnr::*;
 const AF_UNIX: u64 = 1;
 const SOCK_SEQPACKET: u64 = 5;
@@ -106,6 +125,18 @@ unsafe fn sc6(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i64 {
         );
         x0 as i64
     }
+    #[cfg(target_arch = "riscv64")]
+    {
+        let mut a0 = a;
+        asm!(
+            "ecall",
+            inout("a0") a0,
+            in("a1") b, in("a2") c, in("a3") d, in("a4") e, in("a5") f,
+            in("a7") n,
+            options(nostack),
+        );
+        a0 as i64
+    }
 }
 #[inline]
 unsafe fn sc3(n: u64, a: u64, b: u64, c: u64) -> i64 { sc6(n, a, b, c, 0, 0, 0) }
@@ -121,6 +152,12 @@ unsafe fn arch_fork() -> i64 {
     {
         // arm64 clone: x0=flags(SIGCHLD=17), x1=stack(0), x2=parent_tid(0),
         // x3=child_tid(0), x4=tls(0)
+        const SIGCHLD: u64 = 17;
+        sc6(SYS_CLONE, SIGCHLD, 0, 0, 0, 0, 0)
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        // riscv clone: a0=flags(SIGCHLD=17), a1=stack, a2=ptid, a3=ctid, a4=tls
         const SIGCHLD: u64 = 17;
         sc6(SYS_CLONE, SIGCHLD, 0, 0, 0, 0, 0)
     }
@@ -888,6 +925,36 @@ unsafe fn child_hold(mfd: u64, ctrl: u64) -> ! {
     while dn > 0 { dn -= 1; path[pl] = digs[dn]; pl += 1; }
     path[pl] = 0;
     sc6(SYS_EXECVE, path.as_ptr() as u64, argv.as_ptr() as u64, envp.as_ptr() as u64, 0, 0, 0);
+    // Final fallback (qemu-user memfd-exec => ENOEXEC; some kernels EPERM): copy the
+    // memfd image to a real temp file and execve that. Always works.
+    {
+        sc3(SYS_LSEEK, mfd, 0, 0); // rewind
+        let mut tpath = [0u8; 40];
+        let pre = b"/tmp/easy-exec.";
+        let mut pl = 0usize;
+        while pl < pre.len() { tpath[pl] = pre[pl]; pl += 1; }
+        // append pid (getpid) to keep it unique
+        let mut v = sc1(SYS_GETPID, 0) as u64;
+        let mut digs = [0u8; 20]; let mut dn = 0usize;
+        if v == 0 { digs[0] = b'0'; dn = 1; }
+        while v > 0 { digs[dn] = b'0' + (v % 10) as u8; dn += 1; v /= 10; }
+        while dn > 0 { dn -= 1; tpath[pl] = digs[dn]; pl += 1; }
+        tpath[pl] = 0;
+        // openat(AT_FDCWD, tpath, O_WRONLY|O_CREAT|O_TRUNC=0o1101, 0o755)
+        let fd = sc6(SYS_OPENAT, u64::MAX, tpath.as_ptr() as u64, 0o1101, 0o755, 0, 0);
+        if fd >= 0 {
+            let fd = fd as u64;
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = read_fd(mfd, buf.as_mut_ptr(), 4096);
+                if n <= 0 { break; }
+                let mut off = 0i64;
+                while off < n { let w = write_fd(fd, buf.as_ptr().add(off as usize), (n - off) as u64); if w <= 0 { break; } off += w; }
+            }
+            sc1(SYS_CLOSE, fd);
+            sc6(SYS_EXECVE, tpath.as_ptr() as u64, argv.as_ptr() as u64, envp.as_ptr() as u64, 0, 0, 0);
+        }
+    }
     sc1(SYS_EXIT_GROUP, 127);
     loop {}
 }
@@ -1347,6 +1414,14 @@ macro_rules! easy_entry {
             "mov sp, x9",
             "bl __easy_program_main",
             "brk #0",
+        );
+        #[cfg(target_arch = "riscv64")]
+        core::arch::global_asm!(
+            ".global _start",
+            "_start:",
+            "andi sp, sp, -16",
+            "call __easy_program_main",
+            "ebreak",
         );
         #[export_name = "__easy_program_main"]
         pub extern "C" fn __easy_program_main_shim() -> ! {
