@@ -105,6 +105,67 @@ static mut LAST_RECV_FD: u64 = 0;
 /// Status of the last CALL: 0 = ok, 1 = peer died. Read by `call_status()`.
 static mut LAST_CALL_STATUS: u32 = 0;
 
+// ---- Name-based capabilities (endpoint_named / cap_slot_named) --------------
+// Real easyos services resolve their caps BY NAME (FNV-1a of the grant name),
+// never by position. Linux fds carry no name, so the backend keeps a small table
+// mapping (kind_tag, name_hash) -> slot. `cap_copy_named` fills it; the spawned
+// child rebuilds it in `adopt()` from an environment-independent fixed encoding:
+// the name hash is written into a side-channel (NAME_ENV_FILE) at spawn time...
+// Simpler and faithful: `grant_named(slot, kind, name)` is called by a parent in
+// the SAME process tree before fork; the table is inherited by fork (COW). For an
+// exec'd image, the parent serialises the table into a reserved fd that the child
+// reads in adopt(). Both paths keep name resolution working.
+
+const MAX_NAMES: usize = 64;
+#[derive(Clone, Copy)]
+struct NameEnt { kind: u64, hash: u64, slot: u64 }
+static mut NAMES: [NameEnt; MAX_NAMES] = [NameEnt { kind: 0, hash: 0, slot: 0 }; MAX_NAMES];
+static mut NNAMES: usize = 0;
+
+/// FNV-1a 32-bit, identical to easyrt::name_hash — the stable capability name tag.
+pub const fn name_hash(name: &[u8]) -> u64 {
+    let mut h: u64 = 0x811c9dc5;
+    let mut i = 0usize;
+    while i < name.len() {
+        h = ((h ^ (name[i] as u64)) & 0xffff_ffff).wrapping_mul(0x01000193) & 0xffff_ffff;
+        i += 1;
+    }
+    h
+}
+
+/// Record that slot `slot` (of `kind`) is named `name`. Called by cap_copy_named.
+pub fn grant_named(slot: usize, kind: u64, name: &[u8]) {
+    let h = name_hash(name);
+    unsafe {
+        // Replace an existing (kind,hash) or append.
+        let mut i = 0usize;
+        while i < NNAMES {
+            if NAMES[i].kind == kind && NAMES[i].hash == h {
+                NAMES[i].slot = slot as u64;
+                return;
+            }
+            i += 1;
+        }
+        if NNAMES < MAX_NAMES {
+            NAMES[NNAMES] = NameEnt { kind, hash: h, slot: slot as u64 };
+            NNAMES += 1;
+        }
+    }
+}
+
+/// Find the slot granted under `name` for `kind` (0=Endpoint,1=Page,3=Region,4=Notif).
+pub fn find_named(kind: u64, name: &[u8]) -> Option<usize> {
+    let h = name_hash(name);
+    unsafe {
+        let mut i = 0usize;
+        while i < NNAMES {
+            if NAMES[i].kind == kind && NAMES[i].hash == h { return Some(NAMES[i].slot as usize); }
+            i += 1;
+        }
+    }
+    None
+}
+
 unsafe fn obj_alloc(kind: u64, a: u64, len: u64) -> Option<usize> {
     let mut i = 0usize;
     while i < MAX_OBJ {
@@ -209,6 +270,43 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
             _ => u64::MAX,
         },
         S::CAP_OBJID => obj_get(a).map(|o| o.a).unwrap_or(u64::MAX),
+
+        // ---- name-based capabilities (endpoint_named / cap_slot_named) ----
+        // CAP_COPY_NAMED(src_slot, target, rights|hash<<32): tag the capability at
+        // `src_slot` with the name hash so it can be found by name, and record it
+        // in this task's name table. In base-linux the "grant" is same-process-tree
+        // (fork inherits the table; exec serialises it), so we just record.
+        S::CAP_COPY_NAMED => {
+            // Map the object kind to the kernel's kind_tag convention used by
+            // cap_slot_named/endpoint_named: 0=Endpoint, 1=SharedPage, 3=Region,
+            // 4=Notification (5=Device).
+            let okind = obj_get(a).map(|o| o.kind).unwrap_or(0);
+            let tag = match okind { K_ENDPOINT => 0, K_PAGE => 1, K_REGION => 3, K_NOTIF => 4, _ => 5 };
+            // name hash is the high 32 bits of `c` (rights in the low 32).
+            let h = c >> 32;
+            unsafe {
+                if NNAMES < MAX_NAMES {
+                    let mut i = 0usize; let mut dup = false;
+                    while i < NNAMES { if NAMES[i].kind == tag && NAMES[i].hash == h { NAMES[i].slot = a; dup = true; break; } i += 1; }
+                    if !dup { NAMES[NNAMES] = NameEnt { kind: tag, hash: h, slot: a }; NNAMES += 1; }
+                }
+            }
+            a // the slot in this task
+        }
+        // CAP_FIND_NAME(kind_tag, hash) -> slot
+        S::CAP_FIND_NAME => {
+            let kind = a; let h = b;
+            unsafe {
+                let mut i = 0usize;
+                while i < NNAMES {
+                    if NAMES[i].kind == kind && NAMES[i].hash == h { return NAMES[i].slot; }
+                    i += 1;
+                }
+            }
+            u64::MAX
+        }
+        S::CAP_LAST => { unsafe { NAMES[NNAMES.saturating_sub(1)].slot } }
+        S::CAP_COUNT => unsafe { (NNAMES as u64) },
 
         S::SHARED_MAP => {
             let o = match obj_get(a) { Some(o) => o, None => return u64::MAX };
@@ -379,6 +477,7 @@ const ENDPOINT_FD_BASE: u64 = 0x100; // 256
 const PAGE_FD_BASE: u64 = 0x300;     // 768
 const NOTIF_FD_BASE: u64 = 0x500;    // 1280
 const REGION_FD_BASE: u64 = 0x700;   // 1792
+const NAMES_FD: u64 = 0x900;         // serialized name table for an exec'd child
 const ADOPT_SCAN: u64 = 96;          // slots scanned per kind at startup
 
 fn slot_fd(kind: u64, slot: usize) -> u64 {
@@ -408,6 +507,24 @@ pub fn adopt() {
                     OBJ[s] = Obj { kind, a: fd, len };
                 }
             }
+        }
+        // Rebuild the name table from the serialized NAMES_FD, if present.
+        if fd_valid(NAMES_FD) {
+            let mut rec = [0u64; 2]; // (kind, hash) per entry; slot is implied by
+            // We serialize as: [n] then n*3 u64 (kind, hash, slot). Read all.
+            let mut hdr = [0u64; 1];
+            if read_fd(NAMES_FD, hdr.as_mut_ptr() as *mut u8, 8) == 8 {
+                let n = (hdr[0] as usize).min(MAX_NAMES);
+                let mut i = 0usize;
+                while i < n {
+                    let mut triple = [0u64; 3];
+                    if read_fd(NAMES_FD, triple.as_mut_ptr() as *mut u8, 24) != 24 { break; }
+                    NAMES[i] = NameEnt { kind: triple[0], hash: triple[1], slot: triple[2] };
+                    i += 1;
+                }
+                NNAMES = i;
+            }
+            let _ = rec;
         }
     }
 }
@@ -477,14 +594,36 @@ pub fn spawn_image(image: &[u8]) -> Option<isize> {
     }
 }
 
-/// Pin every current capability fd to its fixed slot fd number. Called in the
-/// child right before execveat. Dup2 preserves CLOEXEC-off, so they survive exec.
+/// Pin every current capability fd to its fixed slot fd number, and serialise the
+/// name table into NAMES_FD. Called in the child right before execveat. Dup2
+/// preserves the fd across exec, so the child's adopt() finds both.
 unsafe fn pin_caps_for_exec() {
     for s in 0..MAX_OBJ {
         let o = OBJ[s];
         if o.kind == K_FREE { continue; }
         let target = slot_fd(o.kind, s);
         if target != 0 && o.a != target { sc3(SYS_DUP2, o.a, target, 0); }
+    }
+    // Serialize the name table into a memfd pinned at NAMES_FD.
+    let name = b"easy-names\0";
+    let fd = sc3(SYS_MEMFD_CREATE, name.as_ptr() as u64, 0x1, 0);
+    if fd >= 0 {
+        let fd = fd as u64;
+        let mut buf = [0u64; 1 + MAX_NAMES * 3];
+        buf[0] = NNAMES as u64;
+        let mut i = 0usize;
+        while i < NNAMES {
+            buf[1 + i * 3] = NAMES[i].kind;
+            buf[1 + i * 3 + 1] = NAMES[i].hash;
+            buf[1 + i * 3 + 2] = NAMES[i].slot;
+            i += 1;
+        }
+        let bytes = (1 + NNAMES * 3) * 8;
+        write_fd(fd, buf.as_ptr() as *const u8, bytes as u64);
+        // Seek back to 0 for the reader.
+        sc3(8 /*lseek*/, fd, 0, 0 /*SEEK_SET*/);
+        sc3(SYS_DUP2, fd, NAMES_FD, 0);
+        sc3(8, NAMES_FD, 0, 0);
     }
 }
 
