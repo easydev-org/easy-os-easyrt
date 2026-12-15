@@ -93,6 +93,8 @@ pub mod sys {
     pub const TASK_ALIVE: u64 = 122;   // is task rdi alive? -> 1/0 (session liveness)
     pub const NOTIFY_TRY: u64 = 123;   // non-blocking: take notification slot rdi's pending bits -> bits
     pub const TASK_STATE: u64 = 124;   // raw task rdi state: 0 unused,1 runnable,2 blocked,3 dead,4 faulted
+    pub const SPAWN_SUSPEND: u64 = 125; // spawn child from ELF but leave STOPPED -> tid
+    pub const TASK_START: u64 = 126;   // release a suspended task rdi -> 1/0
     pub const TICKS_RUN: u64 = 94;
     pub const MAP_FRAME: u64 = 92;
 
@@ -622,6 +624,21 @@ pub fn spawn(image: &[u8]) -> Option<usize> {
     } else {
         Some(t as usize)
     }
+}
+
+/// Spawn a child that is fully constructed but STOPPED (not on any run queue). The
+/// caller can grant it capabilities (including name-based session routing) and then
+/// call `start_task` to release it. This is how a resource manager (init) wires a
+/// child before it runs — eliminating the boot race where a child executes before
+/// its capabilities are granted.
+pub fn spawn_suspended(image: &[u8]) -> Option<usize> {
+    let t = unsafe { sys::raw3(sys::SPAWN_SUSPEND, image.as_ptr() as u64, image.len() as u64, 0) };
+    if t == u64::MAX { None } else { Some(t as usize) }
+}
+
+/// Release a suspended task so it starts running. Returns true if it was suspended.
+pub fn start_task(tid: usize) -> bool {
+    (unsafe { sys::raw3(sys::TASK_START, tid as u64, 0, 0) }) == 1
 }
 
 /// Wait for child `tid`; returns its exit code.
