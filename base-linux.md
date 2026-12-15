@@ -150,5 +150,17 @@ enforced caps, no remote address-space map. Documented, not hidden.
   name-based caps, the REAL calcserver, the REAL init+manifest system, and the REAL
   minixfs over a host-file block device with a real client that WRITES and READS
   BACK a file byte-for-byte.
+
+* **A6-init (fs via REAL init)** `base_linux_fs_init.sh` (in easy-os-servers) — the
+  reviewer's requirement: the **REAL `init_rs` reads `/etc/manifest` and spawns the
+  whole fs chain** — hostblk (block driver), minixfs (fs server), and the client —
+  then the client **writes `/nwrite.bin` and reads it back byte-for-byte**
+  (`BASE_LINUX_FS_INIT_PASS`, tags init `ef01/02/03/07/08`, hostblk `d101/d102`,
+  minixfs `7f01`, client `b020/b021/b00f`). init mints the shared block-DMA page
+  (granted to any service requesting the `BLK_DATA_RW` iface, named `blk-data`) and
+  routes the block protocol BY NAME through its provides/wants model:
+    hostblk provides `blk-req`, wants `blk-rep`;
+    minixfs wants `blk-req`, provides `blk-rep` + `fs-open`;
+    client wants `fs-open`.
 * **Next**: net (netstack over host sockets) and desktop (DRM/evdev); then a full
-  product manifest that boots fs + net + desktop natively.
+  product manifest that boots fs + net + desktop together under the real init.
