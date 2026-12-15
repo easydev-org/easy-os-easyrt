@@ -162,5 +162,15 @@ enforced caps, no remote address-space map. Documented, not hidden.
     hostblk provides `blk-req`, wants `blk-rep`;
     minixfs wants `blk-req`, provides `blk-rep` + `fs-open`;
     client wants `fs-open`.
-* **Next**: net (netstack over host sockets) and desktop (DRM/evdev); then a full
-  product manifest that boots fs + net + desktop together under the real init.
+* **A7 (net)** `base_linux_net.sh` (in easy-os-servers) — the **REAL netstack runs
+  over HOST TCP SOCKETS**, booted by the REAL init from /etc/manifest. `hostnet_rs`
+  speaks the exact TCP-terminal protocol (`tcp_open/state/write/read/close` over
+  `TCP_REQ`/`TCP_REP` + a shared dataspace) but is backed by a real Linux socket
+  (easyrt `host_tcp_socket`/`connect`/`send`/`recv`). The REAL client `tcpver` runs
+  unmodified: init spawns hostnet (`ifaces tcp-req-recv,tcp-rep-send`) + tcpver
+  (`preset=netclient`); tcpver connects, writes 4096 bytes, reads them back
+  byte-for-byte → `BASE_LINUX_NET_PASS`. The microkernel gateway 10.0.2.2 maps to
+  127.0.0.1 so real host services are reachable.
+
+* **Next**: desktop (virtio-gpu/input via DRM/evdev) and sqfs; then a full product
+  manifest that boots fs + net + desktop together under the real init.
