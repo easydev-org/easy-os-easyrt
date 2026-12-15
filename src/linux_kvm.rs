@@ -246,6 +246,13 @@ pub fn open_kvm() -> i32 {
 pub type CpuidPolicyFn = fn(function: u32, index: u32, host: [u32; 4]) -> [u32; 4];
 pub static mut CPUID_POLICY: Option<CpuidPolicyFn> = None;
 
+/// Optional port-IN hook: given (port, size) return the value the guest should read. Used for
+/// KVM_EXIT_IO in-direction, where the result must be written to kvm_run.io.data (KVM does NOT take
+/// it from RAX). The embedder (an easyos VMM) registers its device pio read here.
+pub type PioInFn = fn(port: u16, size: u8) -> u64;
+pub static mut PIO_IN: Option<PioInFn> = None;
+pub fn set_pio_in(f: PioInFn) { unsafe { PIO_IN = Some(f); } }
+
 pub fn set_cpuid_policy(f: CpuidPolicyFn) { unsafe { CPUID_POLICY = Some(f); } }
 
 /// Install the VMM's CPUID policy onto a freshly-created vCPU: fetch KVM's supported CPUID,
@@ -602,6 +609,12 @@ pub fn run(slot: u64) -> u64 {
                     let _ = ioctl(v.vcpu_fd as u64, KVM_GET_REGS, &mut r as *mut _ as u64);
                     r.rax = val;
                     let _ = ioctl(v.vcpu_fd as u64, KVM_SET_REGS, &r as *const _ as u64);
+                } else {
+                    // IN: KVM reads the result from kvm_run.io.data, not RAX. Ask the VMM's device
+                    // model (registered hook) and write `size` bytes there.
+                    let val = match unsafe { PIO_IN } { Some(f) => f(port, size), None => 0 };
+                    let mut i = 0usize;
+                    while i < size as usize { *krun.add(data_off + i) = ((val >> (i * 8)) & 0xff) as u8; i += 1; }
                 }
                 30 // EXIT_IO
             }
