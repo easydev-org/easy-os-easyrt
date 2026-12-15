@@ -41,7 +41,7 @@ mod sysnr {
     pub const SYS_POLL: u64 = 7; pub const SYS_LSEEK: u64 = 8; pub const SYS_SOCKET: u64 = 41;
     pub const SYS_CONNECT: u64 = 42; pub const SYS_BIND: u64 = 49; pub const SYS_LISTEN: u64 = 50;
     pub const SYS_ACCEPT: u64 = 43; pub const SYS_SENDTO: u64 = 44; pub const SYS_RECVFROM: u64 = 45;
-    pub const SYS_GETPID: u64 = 39; pub const SYS_CLONE: u64 = 56;
+    pub const SYS_GETPID: u64 = 39; pub const SYS_CLONE: u64 = 56; pub const SYS_EXECVE: u64 = 59;
     pub const SYS_MEMFD_CREATE: u64 = 319;
     pub const SYS_CLOCK_GETTIME: u64 = 228;
     pub const SYS_AT_EMPTY_PATH: u64 = 0x1000;
@@ -60,7 +60,7 @@ mod sysnr {
     pub const SYS_POLL: u64 = 73; pub const SYS_LSEEK: u64 = 62; pub const SYS_SOCKET: u64 = 198;
     pub const SYS_CONNECT: u64 = 203; pub const SYS_BIND: u64 = 200; pub const SYS_LISTEN: u64 = 201;
     pub const SYS_ACCEPT: u64 = 202; pub const SYS_SENDTO: u64 = 206; pub const SYS_RECVFROM: u64 = 207;
-    pub const SYS_GETPID: u64 = 172; pub const SYS_CLONE: u64 = 220;
+    pub const SYS_GETPID: u64 = 172; pub const SYS_CLONE: u64 = 220; pub const SYS_EXECVE: u64 = 221;
     pub const SYS_MEMFD_CREATE: u64 = 279;
     pub const SYS_CLOCK_GETTIME: u64 = 113;
     pub const SYS_AT_EMPTY_PATH: u64 = 0x1000;
@@ -885,7 +885,7 @@ unsafe fn child_hold(mfd: u64, ctrl: u64) -> ! {
     while v > 0 { digs[dn] = b'0' + (v % 10) as u8; dn += 1; v /= 10; }
     while dn > 0 { dn -= 1; path[pl] = digs[dn]; pl += 1; }
     path[pl] = 0;
-    sc6(59, path.as_ptr() as u64, argv.as_ptr() as u64, envp.as_ptr() as u64, 0, 0, 0);
+    sc6(SYS_EXECVE, path.as_ptr() as u64, argv.as_ptr() as u64, envp.as_ptr() as u64, 0, 0, 0);
     sc1(SYS_EXIT_GROUP, 127);
     loop {}
 }
