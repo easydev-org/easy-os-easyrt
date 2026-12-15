@@ -6,4 +6,4 @@ edition = "2021"
 path = "src/lib.rs"
 
 [dependencies]
-manifest = { git = "https://github.com/easydev-org/easy-os-userland.git", rev = "85b4550d7522bb650b4557a18abcf48de152f276" }
+manifest = { git = "https://github.com/easydev-org/easy-os-userland.git", rev = "731728c83bc27ade704efc92d177d274ec5d05a8" }

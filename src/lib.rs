@@ -808,43 +808,6 @@ pub fn find_endpoint() -> Option<u64> {
     let slot = find_cap_kind(CAP_ENDPOINT)?;
     cap_objid(slot)
 }
-/// Endpoint ID behind the `nth` Endpoint capability (to distinguish, e.g., a
-/// server's RECV endpoint from a reply endpoint when both were granted).
-/// Resolve a service's Endpoint capability by its TYPED ordinal
-/// (`manifest::endpoint::Ord`). This is the primary way a service obtains an
-/// endpoint it was granted at a fixed position (e.g. `endpoint(manifest::endpoint::REQ)`
-/// or `endpoint(manifest::ep_nth(preset::NET, iface::TCP_REQ_RECV))`). It never
-/// exposes a bare integer to callers.
-pub fn endpoint(ord: manifest::endpoint::Ord) -> Option<u64> {
-    find_endpoint_nth(ord.index())
-}
-
-/// Low-level ordinal lookup by a raw index. PRIVATE: services use `endpoint(Ord)`
-/// (typed) or `find_named_endpoint()` (by name). Kept off the public surface so no
-/// service can hand a bare `0/1/2` to it.
-pub(crate) fn find_endpoint_nth(nth: usize) -> Option<u64> {
-    let slot = find_cap_nth(CAP_ENDPOINT, nth)?;
-    cap_objid(slot)
-}
-
-/// Resolve an Endpoint capability BY NAME within a service's declared name list.
-/// `declared` is the exact ordered list of session names this service put in its
-/// manifest (`provides` then `wants`, in order); `name` is the one it wants. Because
-/// init grants one Endpoint cap per declared name IN ORDER, the ordinal of `name`
-/// in `declared` is exactly its Endpoint cap index — so callers never write a bare
-/// `find_endpoint_nth(0/1/2)`. Returns the endpoint id, or None if `name` is not in
-/// `declared` (a programming error, caught at the call site, not a silent misroute).
-pub fn find_named_endpoint(declared: &[&[u8]], name: &[u8]) -> Option<u64> {
-    let mut i = 0usize;
-    while i < declared.len() {
-        if declared[i] == name {
-            return find_endpoint_nth(i);
-        }
-        i += 1;
-    }
-    None
-}
-
 /// Rights bits (mirror of the kernel's Rights mask).
 pub const CAP_READ: u8 = 1 << 0;
 pub const CAP_WRITE: u8 = 1 << 1;
