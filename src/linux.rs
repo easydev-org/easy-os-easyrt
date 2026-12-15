@@ -423,6 +423,10 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
         }
         S::SHARED_PHYS => obj_get(a).map(|o| o.a).unwrap_or(0),
 
+        // UNTYPED_CREATE(pages): base-linux has no untyped memory; regions are backed
+        // by memfds directly. Return a benign token (slot 0) so callers using the
+        // untyped->region path (init's framebuffer) proceed; REGION_CREATE ignores it.
+        S::UNTYPED_CREATE => 0,
         S::REGION_CREATE => {
             // A SharedRegion is backed by a memfd so it can be passed to a child and
             // re-mapped there (anonymous mmap cannot cross processes). `a` = pages.
