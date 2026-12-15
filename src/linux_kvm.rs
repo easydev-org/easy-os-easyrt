@@ -564,11 +564,45 @@ fn kdbg(tag: u32, a: u64, b: u64) {
     unsafe { sys6(1, 2, buf.as_ptr() as u64, n as u64, 0,0,0); }
 }
 
+// Minimal 16550 UART, self-contained for the flattened path: KVM hands us every IN/OUT, so we
+// model the register file here and emit THR bytes straight to stdout (fd 1). This guarantees the
+// guest kernel's polled serial output (earlyprintk/console) is visible regardless of the VMM's own
+// pio state. LCR/DLL/DLM tracked so the kernel's baud/DLAB setup is honored.
+static mut UART_LCR: u8 = 0x03;
+static mut UART_DLL: u8 = 0x01;
+static mut UART_DLM: u8 = 0x00;
+static mut UART_IER: u8 = 0x00;
+static mut UART_MCR: u8 = 0x03;
+fn uart_out(port: u16, val: u8) {
+    unsafe {
+        match port & 7 {
+            0 => { if UART_LCR & 0x80 != 0 { UART_DLL = val; } else { sys6(1, 1, (&val as *const u8) as u64, 1, 0,0,0); } }
+            1 => { if UART_LCR & 0x80 != 0 { UART_DLM = val; } else { UART_IER = val; } }
+            3 => { UART_LCR = val; }
+            4 => { UART_MCR = val; }
+            _ => {}
+        }
+    }
+}
+fn uart_in(port: u16) -> u8 {
+    unsafe {
+        match port & 7 {
+            0 => if UART_LCR & 0x80 != 0 { UART_DLL } else { 0 }, // RBR (no RX) / DLL
+            1 => if UART_LCR & 0x80 != 0 { UART_DLM } else { UART_IER }, // DLM / IER
+            2 => 0xC1,        // IIR: FIFOs enabled, no pending interrupt
+            3 => UART_LCR,
+            4 => UART_MCR,
+            5 => 0x60,        // LSR: THRE|TEMT (always ready to transmit)
+            6 => 0xB0,        // MSR
+            _ => 0,           // SCR
+        }
+    }
+}
+
 pub fn run(slot: u64) -> u64 {
     unsafe {
         let v = match VCPUS.get_mut(slot as usize) { Some(v) if v.used => v, _ => return u64::MAX };
         register_memslot(v);
-        kdbg(40,0,0);
         // Push guest architectural state onto KVM. Start from KVM's OWN valid default
         // sregs (so TR/LDT/APIC base and other must-be-valid fields are sane) and
         // override only what the VMM programmed into the shadow VMCS. This avoids
@@ -617,6 +651,7 @@ pub fn run(slot: u64) -> u64 {
                         val |= (*krun.add(data_off + i) as u64) << (i * 8);
                         i += 1;
                     }
+                    if (0x3f8..=0x3ff).contains(&port) { uart_out(port, val as u8); }
                     let mut r = core::mem::zeroed::<KvmRegs>();
                     let _ = ioctl(v.vcpu_fd as u64, KVM_GET_REGS, &mut r as *mut _ as u64);
                     r.rax = val;
@@ -624,7 +659,8 @@ pub fn run(slot: u64) -> u64 {
                 } else {
                     // IN: KVM reads the result from kvm_run.io.data, not RAX. Ask the VMM's device
                     // model (registered hook) and write `size` bytes there.
-                    let val = match unsafe { PIO_IN } { Some(f) => f(port, size), None => 0 };
+                    let val = if (0x3f8..=0x3ff).contains(&port) { uart_in(port) as u64 }
+                              else { match unsafe { PIO_IN } { Some(f) => f(port, size), None => 0 } };
                     let mut i = 0usize;
                     while i < size as usize { *krun.add(data_off + i) = ((val >> (i * 8)) & 0xff) as u8; i += 1; }
                 }
