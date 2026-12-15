@@ -1533,6 +1533,194 @@ pub fn fs_server_buf(buflen: usize) -> Option<SharedBuffer> {
     recv_buffer(buflen)
 }
 
+// ---- Per-client Sessions (Genode-style) ----------------------------------
+//
+// The fixed-endpoint model (`serve_*`) lets MANY clients share one request
+// endpoint. This module adds the Genode `Session` lifecycle on top of the
+// capability primitives: a client OPENs a session by sending one of ITS OWN reply
+// endpoint capabilities; the server MINTS a fresh Endpoint OBJECT for that client
+// and hands it back as a capability. Each client then talks to the server on its
+// OWN endpoint, so sessions are isolated, independently authorizable, and can be
+// closed without affecting other clients.
+//
+// Wire (client -> server, a Call so the server knows the reply binding):
+//   in_caps = [client_reply_ep_slot]        (the client's private reply endpoint)
+//   words   = [OP_OPEN]
+// Server:
+//   let sess_slot = create_endpoint(SEND|RECV|GRANT)   // this client's endpoint
+//   send_cap(client_reply_ep, session_id, sess_slot)   // hand it to the client
+// Client:
+//   session_id = recv(client_reply_ep)
+//   sess_ep    = cap_objid(last_cap_slot())            // the server's ep object
+//   ... then Session::rpc(sess_ep, client_reply_ep, op, arg) ...
+//
+// This is the same shape as Genode's `Session_capability` handshake, expressed
+// with the kernel's endpoint + capability primitives.
+
+/// Opcode a client sends to OPEN a per-client session (high 32 bits).
+pub const OP_OPEN_SESSION: u32 = 0xFFFF_FF00;
+/// Opcode a client sends to CLOSE its session (high 32 bits).
+pub const OP_CLOSE_SESSION: u32 = 0xFFFF_FF01;
+
+/// The maximum number of simultaneous per-client sessions a server tracks.
+pub const MAX_SESSIONS: usize = 16;
+
+/// One server-side session: the endpoint the server receives this client's
+/// requests on, the id it handed the client, and a per-session opaque state word
+/// the server may use to key client context.
+#[derive(Clone, Copy)]
+pub struct SessionSlot {
+    pub ep: u64,
+    pub id: u64,
+    pub state: u64,
+    pub live: bool,
+}
+impl SessionSlot {
+    pub const EMPTY: SessionSlot = SessionSlot { ep: 0, id: 0, state: 0, live: false };
+}
+
+/// Client side: open a session against a service whose OPEN endpoint is
+/// `open_ep`. The client supplies a private reply endpoint it mints itself and
+/// holds RECV on. Returns a `ClientSession` bound to the minted per-client
+/// endpoint, or None if the server refused.
+pub struct ClientSession {
+    pub id: u64,
+    pub ep: u64,        // the server-provided session endpoint object id
+    reply_ep: u64,      // the client's private reply endpoint (RECV here)
+}
+
+impl ClientSession {
+    /// Open a session. `open_ep` = service OPEN endpoint (SEND cap); `reply_ep` =
+    /// the client's OWN reply endpoint object id (must hold RECV on it).
+    pub fn open(open_ep: u64, reply_ep: u64) -> Option<ClientSession> {
+        // Send the OPEN call carrying our reply-endpoint cap; the server replies
+        // the session id word AND a cap to our new session endpoint on reply_ep.
+        let reply_slot = find_cap_of_obj(reply_ep)?;
+        send_cap(open_ep, pack(OP_OPEN_SESSION, 0), reply_slot);
+        let id = recv(reply_ep);
+        let sess_slot = last_cap_slot();
+        if id == 0 || id == u64::MAX || sess_slot < 0 {
+            return None;
+        }
+        let ep = cap_objid(sess_slot as usize)?;
+        Some(ClientSession { id, ep, reply_ep })
+    }
+    /// One RPC to the session endpoint (op in high 32, arg in low 32).
+    pub fn rpc(&self, op: u32, arg: u32) -> u64 {
+        call(self.ep, self.reply_ep, pack(op, arg))
+    }
+    /// From a shared control page the client filled, issue a dataspace RPC that
+    /// carries a buffer capability (zero-copy), on this session.
+    pub fn call_buffer(&self, op: u32, words: &[u64], buf: &SharedBuffer) -> u64 {
+        let mut inw = [0u64; MSG_WORDS - 1];
+        let mut n = 0usize;
+        for &w in words.iter().take(MSG_WORDS - 2) { inw[n] = w; n += 1; }
+        inw[n] = buf.len() as u64; n += 1;
+        let mut out = [0u64; 1];
+        let _ = Session::new(self.ep, self.reply_ep)
+            .rpc_v_caps(op, &inw[..n], &[buf.cap_slot()], &mut out, &mut []);
+        out[0]
+    }
+}
+
+/// Find the capability slot whose object id equals `objid` (so a client can hand
+/// the server a cap to an endpoint it already holds). Scans Endpoint caps.
+fn find_cap_of_obj(objid: u64) -> Option<usize> {
+    let mut i = 0usize;
+    while let Some(slot) = find_cap_nth(CAP_ENDPOINT, i) {
+        if cap_objid(slot) == Some(objid) {
+            return Some(slot);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Server side: a per-client session manager. The server registers ONE OPEN
+/// endpoint (clients send OPEN calls there); `accept()` turns an OPEN request into
+/// a live per-client endpoint. After accepting, the server polls all live session
+/// endpoints with `poll()` (non-blocking) and can serve each client independently.
+pub struct SessionTable {
+    pub open_ep: u64,
+    pub sessions: [SessionSlot; MAX_SESSIONS],
+    next_id: u64,
+}
+
+impl SessionTable {
+    pub const fn new(open_ep: u64) -> SessionTable {
+        SessionTable { open_ep, sessions: [SessionSlot::EMPTY; MAX_SESSIONS], next_id: 1 }
+    }
+
+    /// Try to accept one pending OPEN request on the open endpoint. If a client is
+    /// opening, mint its per-client endpoint, hand it back on the client's reply
+    /// endpoint (the cap delivered with the OPEN), and record the session.
+    /// Returns the accepted session id, or None if nobody is opening.
+    pub fn accept(&mut self) -> Option<u64> {
+        let mut w = [0u64; 1];
+        let n = recvv_nb(self.open_ep, &mut w);
+        if n == 0 {
+            return None;
+        }
+        let op = unpack_op(w[0]);
+        if op != OP_OPEN_SESSION {
+            return None;
+        }
+        // The OPEN carried the client's reply-endpoint cap (last_cap_slot).
+        let client_reply_slot = last_cap_slot();
+        if client_reply_slot < 0 {
+            return None;
+        }
+        let client_reply_ep = cap_objid(client_reply_slot as usize)?;
+        // Mint this client's private endpoint (SEND so the client can send to it,
+        // RECV so we can receive, GRANT so we may hand it out).
+        let sess_slot = create_endpoint(CAP_READ | CAP_WRITE | CAP_SEND | CAP_RECV | CAP_GRANT)?;
+        let ep = cap_objid(sess_slot)?;
+        // Find a free slot.
+        let mut idx = None;
+        for (i, s) in self.sessions.iter().enumerate() {
+            if !s.live { idx = Some(i); break; }
+        }
+        let i = idx?;
+        let id = self.next_id;
+        self.next_id += 1;
+        self.sessions[i] = SessionSlot { ep, id, state: 0, live: true };
+        // Hand the session id + the new endpoint cap to the client on ITS reply ep.
+        send_cap(client_reply_ep, id, sess_slot);
+        Some(id)
+    }
+
+    /// Non-blocking poll: if any live session has a pending request, run
+    /// `handler(session, op, arg)` and reply on that session's endpoint. Returns
+    /// Some((session_index, op, arg)) served, or None if nothing was pending.
+    pub fn poll<F>(&mut self, mut handler: F) -> Option<(usize, u32, u32)>
+    where
+        F: FnMut(&mut SessionSlot, u32, u32) -> Option<u64>,
+    {
+        for i in 0..MAX_SESSIONS {
+            if !self.sessions[i].live { continue; }
+            let mut w = [0u64; 1];
+            if recvv_nb(self.sessions[i].ep, &mut w) == 0 { continue; }
+            let op = unpack_op(w[0]);
+            let arg = unpack_arg(w[0]);
+            if op == OP_CLOSE_SESSION {
+                self.sessions[i].live = false;
+                let _ = reply(0);
+                return Some((i, op, arg));
+            }
+            match handler(&mut self.sessions[i], op, arg) {
+                Some(rep) => { let _ = reply(rep); }
+                None => { self.sessions[i].live = false; let _ = reply(0); }
+            }
+            return Some((i, op, arg));
+        }
+        None
+    }
+
+    pub fn live_count(&self) -> usize {
+        self.sessions.iter().filter(|s| s.live).count()
+    }
+}
+
 // ---- vDSO-style clock page (READ-only, mapped at a fixed VA by the kernel) ----
 /// Fixed user VA where the kernel maps the read-only clock page.
 pub const CLOCK_VA: u64 = 0x80_2000_0000;
