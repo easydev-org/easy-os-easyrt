@@ -100,8 +100,30 @@ QEMU, no root.** Contrast with the microkernel regressions, which need `/dev/kvm
   `endpoint_named(b"calc-req")` (**by name**, the exact call calcserver/fs make)
   across the exec boundary, proving the capability-name model is faithful.
 
-CI: .github/workflows/base-linux.yml runs the whole suite on any Linux runner
-(no KVM/qemu), manual trigger — the always-available correctness net for the ABI.
+* **A4** `base_linux_a4.sh` (in easy-os-servers) — spawns the **REAL, unmodified
+  `calcserver_rs`** as a native Linux process and drives the REAL typed IDL RPC
+  (add(20,22)=42, mul(6,7)=42) over its endpoint (resolved by name `b"req"`), then
+  stops it → `BASELINUX_A4_PASS`.
+* **A5** `base_linux_boot.sh` (in easy-os-servers) — boots the **REAL easyos
+  system**: the launcher plays bootinit, spawns the actual `init_rs` SUSPENDED,
+  grants it the manifest region + fs-open/ctl caps (SCM_RIGHTS), releases it; init
+  reads `/etc/manifest` (inline-ELF services, no block device), spawns `echosrv`
+  (provides=echo) + `echocli` (wants=echo) as separate processes, routes the named
+  "echo" session, and the client's call completes → `BASE_LINUX_BOOT_PASS`
+  (tags: init `EF01/02/03/07/08`, `7160/62` server up+served, `7170/74` client
+  up+OK). This is the actual system, not a component test.
+
+The faithful `spawn`: a child is spawned SUSPENDED (blocks in `recvmsg` on a
+control socketpair); each grant is an SCM_RIGHTS fd + (tag, name-hash) that the
+child dup2's to `HOLD_FD_BASE + <child-assigned slot>`; on release it serialises
+its object+name tables into `NAMES_FD` and execs the image; `adopt()` rebuilds
+them. A Linux endpoint is a socketpair, so when one endpoint object is granted to
+two parties (provider + client) each gets a different end of the pair.
+
+CI: the easy-os-servers `regress` workflow has a **base-linux** job that runs BOTH
+`base_linux_a4.sh` and `base_linux_boot.sh` on the standard runner (no KVM/qemu);
+the easy-os-easyrt repo also has its own `base-linux` workflow for A1–A3. All
+manual-trigger, the always-available correctness net for the ABI.
 
 ## Honest ceiling
 
@@ -110,7 +132,9 @@ enforced caps, no remote address-space map. Documented, not hidden.
 
 ## Roadmap
 
-* **A1–A3 (done)** in-process datapath, cross-process IPC, spawn a separate ELF.
-* **Next** host services: fs → host filesystem (or a real block file), net → host
-  sockets, desktop → DRM/evdev — replacing virtio MMIO, which has no place in a
-  Linux process. Then a full `run` manifest that boots the product servers natively.
+* **A1–A5 (done)** in-process datapath, cross-process IPC, spawn a separate ELF,
+  name-based caps, the REAL calcserver, and the REAL init+manifest system boot.
+* **Next** host-service backends for the remaining product servers: fs →
+  host filesystem (minixfs/sqfs), net → host sockets (netstack), desktop →
+  DRM/evdev — replacing virtio MMIO, which has no place in a Linux process. Then a
+  full product manifest that boots fs + net + desktop natively.
