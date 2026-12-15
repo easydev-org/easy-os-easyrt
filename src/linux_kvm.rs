@@ -599,6 +599,20 @@ fn uart_in(port: u16) -> u8 {
     }
 }
 
+// Build the Linux-boot-protocol identity page tables at 0x9000/0xA000/0xB000 (Firecracker's
+// layout), writing into guest RAM via the memslot's host VA (guest phys == host VA + 0 here). Returns
+// the CR3 value (0x9000) to program, or None if the region isn't known yet.
+fn build_boot_pagetables() -> Option<u64> {
+    let (va, len) = largest_region()?;
+    if len < 0xC000 { return None; }
+    const PML4: u64 = 0x9000; const PDPTE: u64 = 0xA000; const PDE: u64 = 0xB000;
+    let wr = |off: u64, v: u64| unsafe { core::ptr::write_volatile((va + off) as *mut u64, v) };
+    wr(PML4, PDPTE | 0x03);
+    wr(PDPTE, PDE | 0x03);
+    let mut i = 0u64; while i < 512 { wr(PDE + i*8, (i<<21) | 0x83); i+=1; } // [0,1GiB) 2MiB pages
+    Some(PML4)
+}
+
 pub fn run(slot: u64) -> u64 {
     unsafe {
         let v = match VCPUS.get_mut(slot as usize) { Some(v) if v.used => v, _ => return u64::MAX };
@@ -615,6 +629,10 @@ pub fn run(slot: u64) -> u64 {
             let mut s = unsafe { core::mem::zeroed::<KvmSregs>() };
             if ioctl(v.vcpu_fd as u64, KVM_GET_SREGS, &mut s as *mut _ as u64) < 0 { return u64::MAX; }
             apply_shadow_sregs(v, &mut s);
+            // Enter exactly like the proven ehyp-kvm setup_long_mode: identity page tables at
+            // 0x9000 (Firecracker layout) and CR3=0x9000, so the bzImage decompressor/startup_64
+            // sees the same initial paging the working kvm path provides.
+            if let Some(cr3) = build_boot_pagetables() { s.cr3 = cr3; }
             if ioctl(v.vcpu_fd as u64, KVM_SET_SREGS, &mut s as *mut _ as u64) < 0 { return u64::MAX; }
             {
                 let mut cur = unsafe { core::mem::zeroed::<KvmRegs>() };
