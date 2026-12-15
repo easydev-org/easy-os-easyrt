@@ -1130,35 +1130,6 @@ impl Session {
     }
 }
 
-/// Run a per-client SESSION server loop until it has no live sessions and no
-/// OPENs pending. This is the single blessed entrypoint for a component that
-/// wants Genode-style per-client sessions: pass the service's OPEN endpoint and a
-/// handler `(session, op, arg, maybe_buffer) -> Option<reply>`; each client that
-/// OPENs gets its own endpoint + `slot.state`; dataspace requests carry their
-/// buffer to the handler. Returns when every session is closed/stopped.
-///
-/// Use this instead of the fixed-endpoint `serve*` loops when the service keeps
-/// PER-CLIENT state (open files, connection state, per-client quotas). For a
-/// stateless request/reply service (e.g. the read-only fs dataspace protocol), the
-/// plain `serve_caps` loop is simpler and equally concurrent-safe.
-pub fn serve_session<F>(open_ep: u64, mut handler: F) -> !
-where
-    F: FnMut(usize, &mut SessionSlot, u32, u32, Option<SharedBuffer>) -> Option<u64>,
-{
-    let mut table = SessionTable::new(open_ep);
-    // A service is PERSISTENT: it stays alive accepting OPENs and serving sessions
-    // for its whole lifetime (it does not exit just because no client has opened yet
-    // — that would race clients that open a moment later).
-    loop {
-        // Accept any pending OPENs (clients joining).
-        while table.accept().is_some() {}
-        // Serve one pending request if any.
-        if table.poll_buf(&mut handler).is_none() {
-            // Nothing pending this pass: yield so other tasks run (OPENs can arrive).
-            sleep(1);
-        }
-    }
-}
 
 /// Cap-aware mixed serve loop. Like serve_mixed but the handler also receives the
 /// delivered input capability slot (or -1) and can return an output capability
@@ -1603,19 +1574,7 @@ pub fn tcp_connected(req_ep: u64, rep_ep: u64) -> bool {
 pub fn tcp_close(req_ep: u64, rep_ep: u64) { send(req_ep, tcp::OP_CLOSE); let _ = recv(rep_ep); }
 
 pub mod fs {
-    /// Control-page offset where the client writes the NUL-terminated path.
-    pub const P_PATH: usize = 1024;
-    /// Control-page offset where the client writes the destination buffer size (u64).
-    pub const P_BUFLEN: usize = 1304;
-    /// Data-page offset the legacy chunk protocol uses for a chunk (kept for the
-    /// small in-page self-test harnesses; the dataspace path never uses it).
-    pub const P_DATA: usize = 512;
-
-    // Op codes (match `0u64.wrapping_sub(n)`).
-    pub const OP_STOP: u64 = u64::MAX;              // -1
-    pub const OP_PATH_OPEN: u64 = u64::MAX - 9;     // -10
-
-    // ---- Per-client SESSION protocol (the recommended path) -----------------
+    // ---- Per-client SESSION protocol (the only fs protocol) ------------------
     // A client OPENs a session against the fs server's OPEN endpoint, then uses
     // these ops on its OWN session endpoint. Each session has its own open-file
     // handle table (per-session state), so concurrent clients stream independently.
@@ -1699,22 +1658,6 @@ impl Stat {
     pub fn from_word(w: u64) -> Stat {
         Stat { is_dir: w & fs::STAT_DIR != 0, size: w & !fs::STAT_DIR & fs::REPLY_VALUE_MASK }
     }
-}
-
-/// Server side: given the shared control page and the request word, if this is a
-/// dataspace read, return (path, capacity, mapped destination buffer). The client
-/// must have written the path at P_PATH and capacity at P_BUFLEN, and passed the
-/// destination SharedBuffer capability with the request.
-pub fn fs_recv_read(ctl: &[u8]) -> Option<(&[u8], usize, SharedBuffer)> {
-    let cap = rd_u64(ctl, fs::P_BUFLEN) as usize;
-    if cap == 0 { return None; }
-    let path = rd_cstr(ctl, fs::P_PATH);
-    let buf = recv_buffer(cap)?;
-    // Reborrow the path with the page's lifetime (ctl aliases the same page).
-    // SAFETY: path points into the mapped control page which lives for the process;
-    // this returns a slice over it (callers use it only within this request).
-    let path: &[u8] = unsafe { core::slice::from_raw_parts(path.as_ptr(), path.len()) };
-    Some((path, cap, buf))
 }
 
 /// A per-client filesystem SESSION (the recommended fs client). Open once against
