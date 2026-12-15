@@ -29,6 +29,10 @@ use core::arch::asm;
 // ---- x86_64 Linux syscall numbers (the only ABI we speak) -------------------
 const SYS_READ: u64 = 0;
 const SYS_WRITE: u64 = 1;
+const SYS_OPENAT: u64 = 257;   // A6: open a host file (read/write backend)
+const SYS_PREAD64: u64 = 17;   // A6: positioned read (no shared file offset)
+const SYS_PWRITE64: u64 = 18;  // A6: positioned write
+const SYS_FSTAT: u64 = 5;      // A6: file size for a block-device geometry
 const SYS_CLOSE: u64 = 3;
 const SYS_MMAP: u64 = 9;
 const SYS_MUNMAP: u64 = 11;
@@ -106,6 +110,9 @@ static mut OBJ: [Obj; MAX_OBJ] = [Obj { kind: K_FREE, a: 0, len: 0 }; MAX_OBJ];
 /// The fd the last RECV/RECVV consumed a message on — the reply target for the
 /// server side of a Session (the analogue of the kernel's one-shot reply binding).
 static mut LAST_RECV_FD: u64 = 0;
+/// Slot of the object created from a capability received with the last message,
+/// or -1 if the message carried none. Read by `cap_last_slot()`.
+static mut LAST_CAP_SLOT: i64 = -1;
 /// Status of the last CALL: 0 = ok, 1 = peer died. Read by `call_status()`.
 static mut LAST_CALL_STATUS: u32 = 0;
 
@@ -191,6 +198,28 @@ unsafe fn write_dec(mut v: u64) {
     write_fd(1, buf.as_ptr().add(i), (20 - i) as u64);
 }
 unsafe fn write_str(s: &[u8]) { write_fd(1, s.as_ptr(), s.len() as u64); }
+/// Atomic debug line: one write(2) of a compact 3-field record (no interleaving).
+pub unsafe fn dbg(tag: u64, a: u64, b: u64) {
+    let mut buf = [0u8; 64];
+    let mut n = 0usize;
+    put_str(&mut buf, &mut n, b"T");
+    put_dec(&mut buf, &mut n, tag);
+    put_str(&mut buf, &mut n, b" ");
+    put_dec(&mut buf, &mut n, a);
+    put_str(&mut buf, &mut n, b" ");
+    put_dec(&mut buf, &mut n, b);
+    put_str(&mut buf, &mut n, b"\n");
+    write_fd(1, buf.as_ptr(), n as u64);
+}
+fn put_str(buf: &mut [u8; 64], n: &mut usize, sl: &[u8]) {
+    for &c in sl { if *n < 63 { buf[*n] = c; *n += 1; } }
+}
+fn put_dec(buf: &mut [u8; 64], n: &mut usize, mut v: u64) {
+    let mut d = [0u8; 20]; let mut i = 20usize;
+    if v == 0 { i -= 1; d[i] = b'0'; }
+    while v > 0 { i -= 1; d[i] = b'0' + (v % 10) as u8; v /= 10; }
+    while i < 20 { if *n < 63 { buf[*n] = d[i]; *n += 1; } i += 1; }
+}
 
 /// The syscall dispatcher: easyos number -> Linux mechanism. `u64::MAX` means
 /// "unsupported in base-linux", which every typed wrapper already maps to
@@ -331,12 +360,34 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
             u64::MAX
         }
         S::CAP_LAST => {
-            // "The cap slot received with the last message, or <0 if none." base-linux
-            // has no kernel cap transfer over IPC (SCM_RIGHTS is a later milestone),
-            // so a normal RPC carries NO capability: return -1 (i64::MAX as u64 is
-            // wrong; the caller compares `last_cap_slot() >= 0`). We return -1.
-            let _ = NAMES;
-            (-1i64) as u64
+            // The object slot that received a capability with the last RECV/RECVV,
+            // or -1 if none. Set by recv_capture() when an SCM_RIGHTS fd arrived.
+            unsafe { LAST_CAP_SLOT as u64 }
+        }
+        // CAP_FIND(tag, id, nth): the nth object slot of `tag` whose objid == id
+        // (id == u64::MAX = any), in slot order. This is what find_cap_nth uses.
+        S::CAP_FIND => {
+            let tag = a; let want_id = b; let nth = c as usize;
+            let okind = match tag { 0 => K_ENDPOINT, 1 => K_PAGE, 3 => K_REGION, 4 => K_NOTIF, 5 => K_FREE, _ => K_FREE };
+            let mut seen = 0usize;
+            unsafe {
+                let mut s = 0usize;
+                while s < MAX_OBJ {
+                    if OBJ[s].kind != K_FREE && OBJ[s].kind == okind {
+                        let oid = match OBJ[s].kind {
+                            K_ENDPOINT | K_NOTIF => OBJ[s].a,
+                            _ => s as u64, // pages/regions: objid is the slot
+                        };
+                        let id_ok = want_id == u64::MAX || want_id == oid;
+                        if id_ok {
+                            if seen == nth { return s as u64; }
+                            seen += 1;
+                        }
+                    }
+                    s += 1;
+                }
+            }
+            u64::MAX
         }
         S::CAP_COUNT => unsafe { (NNAMES as u64) },
 
@@ -380,18 +431,48 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
             let cnt = c.min(MSG_WORDS as u64);
             write_fd(a, b as *const u8, cnt * 8); 0
         }
+        // SEND_CAPS(ep, word, cap_slots_ptr, count): send the word plus, for each
+        // cap slot, its fd via SCM_RIGHTS (capability transfer — the fs session
+        // OPEN handshake and shared-buffer RPC rely on this). We transfer the first
+        // cap (the real protocol sends one); the word rides in the payload.
+        S::SEND_CAPS => {
+            let word = b;
+            let slots_ptr = c as *const u64;
+            let count = d as usize;
+            // Transfer the first cap slot's object fd (if any) with the message.
+            let mut xfd: i64 = -1;
+            if count > 0 {
+                let s = *slots_ptr as usize;
+                if let Some(o) = obj_get(s as u64) {
+                    // Endpoints are socketpairs: hand over the PEER end so the
+                    // receiver reads what we write (a socket never reads its own writes).
+                    xfd = if o.kind == K_ENDPOINT && o.len != 0 { o.len as i64 } else { o.a as i64 };
+                }
+            }
+            let mut wbuf = [word];
+            let r = sendmsg_fd(a, xfd, wbuf.as_mut_ptr() as *const u8, 8);
+            if r == 8 { 0 } else { u64::MAX }
+        }
         S::RECV => {
             let mut w = [0u64; 1];
-            let r = read_fd(a, w.as_mut_ptr() as *mut u8, 8);
-            if r == 8 { LAST_RECV_FD = a; w[0] } else { u64::MAX }
+            let mut got: i64 = -1;
+            let r = recvmsg_fd(a, w.as_mut_ptr() as *mut u8, 8, &mut got, false);
+            if r == 8 {
+                LAST_RECV_FD = a;
+                LAST_CAP_SLOT = adopt_recv_fd(got);
+                w[0]
+            } else { u64::MAX }
         }
         S::RECVV | S::RECVV_NB => {
+            let dontwait = n == S::RECVV_NB;
             let max = c.min(MSG_WORDS as u64);
-            let r = read_fd(a, b as *mut u8, max * 8);
+            let mut got: i64 = -1;
+            let r = recvmsg_fd(a, b as *mut u8, (max * 8) as usize, &mut got, dontwait);
             if r <= 0 {
                 0
             } else {
                 LAST_RECV_FD = a;
+                LAST_CAP_SLOT = adopt_recv_fd(got);
                 (r as u64) / 8
             }
         }
@@ -554,8 +635,62 @@ unsafe fn ctrl_send(ctrl: u64, fd: i64, words: &[u64; 4]) -> bool {
     sc6(SYS_SENDMSG, ctrl, (&mh) as *const MsgHdr as u64, 0, 0, 0, 0) == 32
 }
 
+/// Send `len` bytes from `buf` on `sock`, transferring `fd` via SCM_RIGHTS when
+/// fd >= 0. Returns the sendmsg result (== len on success, <0 on error).
+unsafe fn sendmsg_fd(sock: u64, fd: i64, buf: *const u8, len: usize) -> i64 {
+    let mut iov = IoVec { base: buf as u64, len: len as u64 };
+    let mut cbuf = [0u8; 32];
+    let mut controllen = 0usize;
+    if fd >= 0 {
+        controllen = 24;
+        *(cbuf.as_mut_ptr() as *mut u64) = controllen as u64;
+        *(cbuf.as_mut_ptr().add(8) as *mut i32) = 1;   // SOL_SOCKET
+        *(cbuf.as_mut_ptr().add(12) as *mut i32) = 1;  // SCM_RIGHTS
+        *(cbuf.as_mut_ptr().add(16) as *mut i32) = fd as i32;
+    }
+    let mh = MsgHdr {
+        name: 0, namelen: 0, _pad0: 0,
+        iov: (&mut iov) as *mut IoVec as u64, iovlen: 1,
+        control: cbuf.as_mut_ptr() as u64, controllen: controllen as u64,
+        flags: 0, _pad1: 0,
+    };
+    sc6(SYS_SENDMSG, sock, (&mh) as *const MsgHdr as u64, 0, 0, 0, 0)
+}
+
+/// Receive up to `max` bytes into `buf` on `sock`; if an SCM_RIGHTS fd arrives,
+/// store it in `*got_fd` (-1 otherwise). `dontwait` sets MSG_DONTWAIT (0x40).
+/// Returns bytes received (<0 on error, 0/negative-would-block when dontwait).
+unsafe fn recvmsg_fd(sock: u64, buf: *mut u8, max: usize, got_fd: &mut i64, dontwait: bool) -> i64 {
+    *got_fd = -1;
+    let mut iov = IoVec { base: buf as u64, len: max as u64 };
+    let mut cbuf = [0u8; 32];
+    let mut mh = MsgHdr {
+        name: 0, namelen: 0, _pad0: 0,
+        iov: (&mut iov) as *mut IoVec as u64, iovlen: 1,
+        control: cbuf.as_mut_ptr() as u64, controllen: 32,
+        flags: if dontwait { 0x40 } else { 0 }, _pad1: 0,
+    };
+    let r = sc6(SYS_RECVMSG, sock, (&mut mh) as *mut MsgHdr as u64, 0, 0, 0, 0);
+    if r > 0 && mh.controllen >= 24 {
+        *got_fd = *(cbuf.as_ptr().add(16) as *const i32) as i64;
+    }
+    r
+}
+
 const CTRL_OP_GRANT: u64 = 0;
 const CTRL_OP_GO: u64 = 1;
+
+/// Adopt an fd received with an IPC message as a new capability slot. The fs
+/// session handshake transfers an ENDPOINT (the server-minted session endpoint),
+/// so we treat a received fd as an Endpoint object and return its slot (or -1 if
+/// none). Other fd kinds would be added here when a protocol transfers them.
+unsafe fn adopt_recv_fd(got: i64) -> i64 {
+    if got < 0 { return -1; }
+    match obj_alloc(K_ENDPOINT, got as u64, 0) {
+        Some(s) => s as i64,
+        None => { sc1(SYS_CLOSE, got as u64); -1 }
+    }
+}
 
 // A held child's capabilities are pinned to fds HOLD_FD_BASE + slot, where `slot`
 // is a SINGLE global counter across all kinds — so slot indices are globally unique
@@ -918,6 +1053,45 @@ pub fn mono_ns() -> u64 {
     let mut ts = [0u64; 2]; // (sec, nsec)
     unsafe { sc3(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, ts.as_ptr() as u64, 0); }
     ts[0] * 1_000_000_000 + ts[1]
+}
+
+// ---- A6: HOST FILES — a host-backed block device / filesystem for base-linux --
+//
+// A real easyos block driver (virtio_blk) speaks a sector protocol backed by a
+// virtio device. In base-linux the equivalent "device" is a HOST FILE: a driver
+// (hostblk) opens a minix image on the host and serves the SAME sector protocol
+// from it, so the real minixfs_rs runs unmodified. These are the host-file
+// primitives that backend uses; they are Linux-only (a microkernel service cannot
+// touch the host filesystem, which is exactly what makes this base-linux).
+
+/// Open a host file by NUL-terminated path; `write` selects O_RDWR vs O_RDONLY.
+/// Returns the fd, or None.
+pub fn host_open(path: &[u8], write: bool) -> Option<u64> {
+    // O_RDONLY=0, O_RDWR=2; O_CLOEXEC=0x80000 so it never leaks across spawn.
+    let flags: u64 = if write { 2 } else { 0 } | 0x80000;
+    let r = unsafe { sc6(SYS_OPENAT, u64::MAX /*AT_FDCWD*/, path.as_ptr() as u64, flags, 0, 0, 0) };
+    if r < 0 { None } else { Some(r as u64) }
+}
+
+/// Positioned read of up to `buf.len()` bytes at `off`. Returns bytes read, or 0.
+pub fn host_pread(fd: u64, buf: &mut [u8], off: u64) -> usize {
+    let r = unsafe { sc6(SYS_PREAD64, fd, buf.as_mut_ptr() as u64, buf.len() as u64, off, 0, 0) };
+    if r <= 0 { 0 } else { r as usize }
+}
+
+/// Positioned write of `buf.len()` bytes at `off`. Returns bytes written, or 0.
+pub fn host_pwrite(fd: u64, buf: &[u8], off: u64) -> usize {
+    let r = unsafe { sc6(SYS_PWRITE64, fd, buf.as_ptr() as u64, buf.len() as u64, off, 0, 0) };
+    if r <= 0 { 0 } else { r as usize }
+}
+
+/// Size of a host file in bytes (via fstat st_size at offset 48 in struct stat).
+pub fn host_size(fd: u64) -> u64 {
+    // struct stat (x86_64): st_size is a signed 64-bit at byte offset 48.
+    let mut st = [0u8; 144];
+    let r = unsafe { sc6(SYS_FSTAT, fd, st.as_mut_ptr() as u64, 0, 0, 0, 0) };
+    if r != 0 { return 0; }
+    u64::from_le_bytes([st[48], st[49], st[50], st[51], st[52], st[53], st[54], st[55]])
 }
 
 // ---- Freestanding mem/panic symbols (no libc, no compiler_builtins mem) ------
