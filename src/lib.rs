@@ -101,6 +101,11 @@ pub mod sys {
     pub const MAP_FRAME: u64 = 92;
 
     /// Raw syscall with up to 4 arguments (the 4th via r10).
+    ///
+    /// TWO WORLDS, ONE ABI: on the easyos microkernel this executes `int 0x80`;
+    /// on the `x86_64-unknown-linux-gnu` base-linux target it decodes the SAME
+    /// syscall number and drives the real Linux kernel (see `crate::linux`).
+    #[cfg(not(target_os = "linux"))]
     #[inline]
     pub unsafe fn raw4(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
         let r: u64;
@@ -115,6 +120,7 @@ pub mod sys {
     }
 
     /// Raw syscall with up to 3 arguments. The single unsafe primitive.
+    #[cfg(not(target_os = "linux"))]
     #[inline]
     pub unsafe fn raw3(n: u64, a: u64, b: u64, c: u64) -> u64 {
         let r: u64;
@@ -127,9 +133,26 @@ pub mod sys {
         );
         r
     }
+
+    /// base-linux: same numbers, dispatched to real Linux mechanisms.
+    #[cfg(target_os = "linux")]
+    #[inline]
+    pub unsafe fn raw4(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
+        crate::linux::dispatch(n, a, b, c, d)
+    }
+    #[cfg(target_os = "linux")]
+    #[inline]
+    pub unsafe fn raw3(n: u64, a: u64, b: u64, c: u64) -> u64 {
+        crate::linux::dispatch(n, a, b, c, 0)
+    }
 }
 
 pub use sys as nr;
+
+/// base-linux backend: only compiled for the Linux user-space target. Everything
+/// else (the microkernel target) uses the `int 0x80` bodies above.
+#[cfg(target_os = "linux")]
+pub mod linux;
 
 /// Panic handler for no_std user programs: log and exit non-zero (a faulting
 /// server must not take the system down; the kernel kills only this task).
@@ -1932,17 +1955,26 @@ struct ClockPage {
 }
 
 /// Read the raw timer tick count (no syscall — a plain memory load).
+#[cfg(not(target_os = "linux"))]
 #[inline]
 pub fn clock_ticks() -> u64 {
     // SAFETY: the kernel maps this page READ-only into every task at CLOCK_VA.
     unsafe { core::ptr::read_volatile((CLOCK_VA + 8) as *const u64) }
 }
+/// base-linux: no clock page — ticks are milliseconds of monotonic time.
+#[cfg(target_os = "linux")]
+#[inline]
+pub fn clock_ticks() -> u64 { crate::linux::mono_ns() / 1_000_000 }
 
 /// Timer frequency in Hz (ticks per second).
 #[inline]
 
 /// Milliseconds since boot.
 #[inline]
+#[cfg(not(target_os = "linux"))]
 pub fn clock_millis() -> u64 {
     unsafe { core::ptr::read_volatile((CLOCK_VA + 32) as *const u64) }
 }
+#[cfg(target_os = "linux")]
+#[inline]
+pub fn clock_millis() -> u64 { crate::linux::mono_ns() / 1_000_000 }
