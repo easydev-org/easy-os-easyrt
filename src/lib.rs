@@ -1080,7 +1080,7 @@ where
 /// plain `serve_caps` loop is simpler and equally concurrent-safe.
 pub fn serve_session<F>(open_ep: u64, mut handler: F) -> !
 where
-    F: FnMut(&mut SessionSlot, u32, u32, Option<SharedBuffer>) -> Option<u64>,
+    F: FnMut(usize, &mut SessionSlot, u32, u32, Option<SharedBuffer>) -> Option<u64>,
 {
     let mut table = SessionTable::new(open_ep);
     // A service is PERSISTENT: it stays alive accepting OPENs and serving sessions
@@ -1470,6 +1470,21 @@ pub mod fs {
     pub const OP_READ_INTO: u64 = u64::MAX - 19;    // -20  (dataspace: read whole file into a SharedBuffer)
     pub const OP_WRITE_FROM: u64 = u64::MAX - 18;   // -19  (dataspace: write a whole file from a SharedBuffer)
     pub const OP_SIZE: u64 = u64::MAX - 20;         // -21  (stateless: reply = file size for the path in the buffer)
+
+    // ---- Per-client SESSION protocol (the recommended path) -----------------
+    // A client OPENs a session against the fs server's OPEN endpoint, then uses
+    // these ops on its OWN session endpoint. Each session has its own open-file
+    // handle table (per-session state), so concurrent clients stream independently.
+    // A request is ONE packed word (op<<32 | arg) + (for data ops) the caller's
+    // SharedBuffer capability. The buffer holds: [path NUL][payload...].
+    pub const SOP_OPEN_READ: u32 = 0x51;   // arg=buf_len; buffer[0..]=path -> reply handle (0=fail)
+    pub const SOP_SIZE: u32     = 0x52;    // arg=buf_len; buffer[0..]=path -> reply file size
+    pub const SOP_READ: u32     = 0x53;    // arg=buf_len; handle at buffer[0..8], read offset at [8..16]; file bytes -> buffer; reply n
+    pub const SOP_WRITE: u32    = 0x54;    // arg=buf_len; path@[0..], data@[256..]; reply bytes written
+    pub const SOP_CLOSE: u32    = 0x55;    // arg=handle -> reply 0
+    pub const SOP_STAT: u32     = 0x56;    // arg=buf_len; path@[0..] -> reply (isdir<<63)|size
+    /// Bytes reserved at the start of a data buffer for the path / handle header.
+    pub const SESS_HDR: usize = 256;
 }
 
 /// Server side: given the shared control page and the request word, if this is a
@@ -1561,6 +1576,57 @@ pub fn fs_write_all(req_ep: u64, rep_ep: u64, _ctl: &mut SharedPage, path: &[u8]
 pub fn fs_server_buf(buflen: usize) -> Option<SharedBuffer> {
     if buflen < FS_BUF_PATH_MAX { return None; }
     recv_buffer(buflen)
+}
+
+/// A per-client filesystem SESSION (the recommended fs client). Open once against
+/// the fs server's OPEN endpoint; then read/write whole files, each request on
+/// your OWN session endpoint with your OWN buffer. The server keeps per-session
+/// open-file state, so concurrent clients stream independently.
+pub struct FsSession {
+    sess: ClientSession,
+}
+
+impl FsSession {
+    /// Open a session against the fs server. `open_ep` = the server's OPEN endpoint
+    /// (SEND cap). Mints a private reply endpoint internally and returns the bound
+    /// session, or None if the server refused.
+    pub fn open(open_ep: u64) -> Option<FsSession> {
+        let rep_slot = create_endpoint(CAP_RECV | CAP_SEND | CAP_GRANT)?;
+        let rep_ep = cap_objid(rep_slot)?;
+        let sess = ClientSession::open(open_ep, rep_ep)?;
+        Some(FsSession { sess })
+    }
+
+    /// Read the whole file at `path`. Returns (buffer, len) on success.
+    pub fn read_all(&self, path: &[u8]) -> Option<(SharedBuffer, usize)> {
+        if path.len() + 1 > fs::SESS_HDR { return None; }
+        // Size query.
+        let mut q = SharedBuffer::create(fs::SESS_HDR)?;
+        wr_cstr(q.as_mut_slice(), 0, path);
+        let size = self.sess.call_buffer(fs::SOP_SIZE, &[], &q) as usize;
+        if size == 0 { return None; }
+        // Read into a buffer: header[0..8]=handle(later), we pass path@0 and the
+        // server opens+reads in one shot for whole-file reads.
+        let cap = fs::SESS_HDR + size;
+        let mut buf = SharedBuffer::create(cap)?;
+        wr_cstr(buf.as_mut_slice(), 0, path);
+        let got = self.sess.call_buffer(fs::SOP_READ, &[size as u64], &buf) as usize;
+        if got != size { return None; }
+        // Move the payload to the front so callers see bytes [0..size].
+        buf.as_mut_slice().copy_within(fs::SESS_HDR..fs::SESS_HDR + size, 0);
+        Some((buf, size))
+    }
+
+    /// Write `data` to `path`. Returns true if the whole file was written.
+    pub fn write_all(&self, path: &[u8], data: &[u8]) -> bool {
+        let len = data.len();
+        if len == 0 || path.len() + 1 > fs::SESS_HDR { return false; }
+        let cap = fs::SESS_HDR + len;
+        let mut buf = match SharedBuffer::create(cap) { Some(b) => b, None => return false };
+        wr_cstr(buf.as_mut_slice(), 0, path);
+        buf.as_mut_slice()[fs::SESS_HDR..fs::SESS_HDR + len].copy_from_slice(data);
+        (self.sess.call_buffer(fs::SOP_WRITE, &[len as u64], &buf) as usize) == len
+    }
 }
 
 // ---- Per-client Sessions (Genode-style) ----------------------------------
@@ -1759,7 +1825,7 @@ impl SessionTable {
     /// Returns Some((index, op, arg)) served, or None.
     pub fn poll_buf<F>(&mut self, mut handler: F) -> Option<(usize, u32, u32)>
     where
-        F: FnMut(&mut SessionSlot, u32, u32, Option<SharedBuffer>) -> Option<u64>,
+        F: FnMut(usize, &mut SessionSlot, u32, u32, Option<SharedBuffer>) -> Option<u64>,
     {
         for i in 0..MAX_SESSIONS {
             if !self.sessions[i].live { continue; }
@@ -1775,7 +1841,7 @@ impl SessionTable {
             // A buffer capability, if delivered, becomes this request's dataspace.
             let cap_slot = last_cap_slot();
             let buf = if cap_slot >= 0 { recv_buffer(arg as usize) } else { None };
-            match handler(&mut self.sessions[i], op, arg, buf) {
+            match handler(i, &mut self.sessions[i], op, arg, buf) {
                 Some(rep) => { let _ = reply(rep); }
                 None => { self.sessions[i].live = false; let _ = reply(0); }
             }
