@@ -1559,9 +1559,6 @@ pub mod fs {
     // Op codes (match `0u64.wrapping_sub(n)`).
     pub const OP_STOP: u64 = u64::MAX;              // -1
     pub const OP_PATH_OPEN: u64 = u64::MAX - 9;     // -10
-    pub const OP_READ_INTO: u64 = u64::MAX - 19;    // -20  (dataspace: read whole file into a SharedBuffer)
-    pub const OP_WRITE_FROM: u64 = u64::MAX - 18;   // -19  (dataspace: write a whole file from a SharedBuffer)
-    pub const OP_SIZE: u64 = u64::MAX - 20;         // -21  (stateless: reply = file size for the path in the buffer)
 
     // ---- Per-client SESSION protocol (the recommended path) -----------------
     // A client OPENs a session against the fs server's OPEN endpoint, then uses
@@ -1574,9 +1571,79 @@ pub mod fs {
     pub const SOP_READ: u32     = 0x53;    // arg=buf_len; handle at buffer[0..8], read offset at [8..16]; file bytes -> buffer; reply n
     pub const SOP_WRITE: u32    = 0x54;    // arg=buf_len; path@[0..], data@[256..]; reply bytes written
     pub const SOP_CLOSE: u32    = 0x55;    // arg=handle -> reply 0
-    pub const SOP_STAT: u32     = 0x56;    // arg=buf_len; path@[0..] -> reply (isdir<<63)|size
+    pub const SOP_STAT: u32     = 0x56;    // arg=buf_len; path@[0..] -> reply Stat{is_dir,size}
     /// Bytes reserved at the start of a data buffer for the path / handle header.
     pub const SESS_HDR: usize = 256;
+
+    // ---- Unified reply envelope (status vs data separated) -------------------
+    //
+    // A session reply is ONE word. To make "the call failed" distinguishable from
+    // "the call returned 0" (a 0-byte file vs a missing file), every reply is an
+    // envelope:
+    //
+    //   bit 63      = error flag
+    //   error:       low 32 bits = errno (ERR_*)
+    //   ok:          low 63 bits = the value (size / bytes written / handle)
+    //
+    // `Reply::ok(v)` / `Reply::err(e)` build it; `decode_reply(word)` splits it. The
+    // STAT reply packs is_dir into bit 62 (inside the OK value), so it coexists.
+    pub const REPLY_ERR: u64 = 1 << 63;
+    /// STAT: directory flag lives at bit 62 of an OK reply (below the error bit).
+    pub const STAT_DIR: u64 = 1 << 62;
+    /// Mask for the payload of an OK reply (all bits except the error flag).
+    pub const REPLY_VALUE_MASK: u64 = !REPLY_ERR;
+
+    // errno values (kept small + stable; the subset fs ops need).
+    pub const ERR_NONE: u32 = 0;
+    pub const ERR_NOENT: u32 = 2;   // no such file or directory
+    pub const ERR_IO: u32 = 5;      // I/O error
+    pub const ERR_NOTDIR: u32 = 20; // not a directory
+    pub const ERR_ISDIR: u32 = 21;  // is a directory
+    pub const ERR_INVAL: u32 = 22;  // invalid argument
+    pub const ERR_NOSPC: u32 = 28;  // no space left
+    pub const ERR_ROFS: u32 = 30;   // read-only filesystem
+}
+
+/// Build/parse the one-word fs reply envelope. `ok(v)` sets the value bits,
+/// `err(e)` sets the error flag + errno; `decode` returns Ok(value) / Err(errno).
+#[derive(Clone, Copy)]
+pub struct Reply(pub u64);
+impl Reply {
+    #[inline]
+    pub fn ok(v: u64) -> Reply { Reply(v & fs::REPLY_VALUE_MASK) }
+    #[inline]
+    pub fn err(e: u32) -> Reply { Reply(fs::REPLY_ERR | (e as u64)) }
+    #[inline]
+    pub fn word(self) -> u64 { self.0 }
+    #[inline]
+    pub fn decode(self) -> Result<u64, u32> {
+        if self.0 & fs::REPLY_ERR != 0 { Err((self.0 & 0xffff_ffff) as u32) } else { Ok(self.0) }
+    }
+}
+
+/// Decode a raw fs reply word into Ok(value) / Err(errno).
+#[inline]
+pub fn decode_reply(word: u64) -> Result<u64, u32> {
+    Reply(word).decode()
+}
+
+/// A STAT result: directory flag + size, carried in an OK reply envelope.
+#[derive(Clone, Copy)]
+pub struct Stat {
+    pub is_dir: bool,
+    pub size: u64,
+}
+impl Stat {
+    #[inline]
+    pub fn to_word(self) -> u64 {
+        let mut w = self.size & !fs::STAT_DIR;
+        if self.is_dir { w |= fs::STAT_DIR; }
+        w
+    }
+    #[inline]
+    pub fn from_word(w: u64) -> Stat {
+        Stat { is_dir: w & fs::STAT_DIR != 0, size: w & !fs::STAT_DIR & fs::REPLY_VALUE_MASK }
+    }
 }
 
 /// Server side: given the shared control page and the request word, if this is a
@@ -1593,81 +1660,6 @@ pub fn fs_recv_read(ctl: &[u8]) -> Option<(&[u8], usize, SharedBuffer)> {
     // this returns a slice over it (callers use it only within this request).
     let path: &[u8] = unsafe { core::slice::from_raw_parts(path.as_ptr(), path.len()) };
     Some((path, cap, buf))
-}
-
-/// Byte offset (in an fs data SharedBuffer) where the file data begins for a
-/// WRITE, and the reserved region for the NUL-terminated path for a READ/WRITE.
-/// Keeping the path IN the caller's own buffer (not a shared control page) makes
-/// the protocol fully stateless and safe for concurrent clients.
-pub const FS_BUF_PATH_MAX: usize = 256;
-
-/// One dataspace RPC: send [op, buflen] words + the buffer capability, receive a
-/// single reply word. The server maps the SAME pages (recv_buffer) and replies to
-/// THIS caller via the one-shot reply capability — fully concurrent-safe.
-pub fn fs_buf_call(req_ep: u64, rep_ep: u64, op: u64, buf: &SharedBuffer) -> u64 {
-    // ONE packed word (op<<32 | buflen) + the buffer cap, sent as an seL4 Call
-    // (Session::callv). The kernel stamps the request with a one-shot reply
-    // binding, so the server replies to EXACTLY this caller (e::reply); concurrent
-    // fs clients are therefore demultiplexed correctly even on the shared fs
-    // request/reply endpoints. The caller must hold SEND on `req_ep` and RECV on
-    // `rep_ep` (the fs interface grants both). The path lives INSIDE the caller's
-    // own buffer, so the endpoint carries no per-client state.
-    //
-    // NB: this requires a kernel whose Call() delivers the reply correctly when
-    // the server was not yet blocked (easy-os-kernel >= the sched Call-wake fix;
-    // without it the first calls returned an empty reply). fs_conc_regress.sh
-    // validates true concurrent correctness on such a kernel.
-    let word = ((op & 0xffff_ffff) << 32) | (buf.len() as u64 & 0xffff_ffff);
-    let sess = Session::new(req_ep, rep_ep);
-    let inw = [word];
-    let mut out = [0u64; 1];
-    let mut oc = [0usize; 1];
-    let n = sess.callv(&inw, &[buf.cap_slot()], &mut out, &mut oc).unwrap_or(0);
-    if n >= 1 { out[0] } else { 0 }
-}
-
-/// Client side: read the whole file at `path` into a freshly created SharedBuffer
-/// via the STATELESS dataspace protocol. Phase 1 (OP_SIZE) asks the size using a
-/// path-only buffer; phase 2 (OP_READ_INTO) hands a buffer big enough and the
-/// server decodes the file straight into bytes [0..size]. No shared control page,
-/// so any number of clients may read concurrently (each has its own buffer).
-/// Returns (buffer, size) where buffer.as_slice()[..size] is the file.
-pub fn fs_read_all(req_ep: u64, rep_ep: u64, _ctl: &mut SharedPage, path: &[u8]) -> Option<(SharedBuffer, usize)> {
-    if path.len() + 1 > FS_BUF_PATH_MAX { return None; }
-    // Phase 1: size query (path-only buffer).
-    let mut q = SharedBuffer::create(FS_BUF_PATH_MAX)?;
-    wr_cstr(q.as_mut_slice(), 0, path);
-    let size = fs_buf_call(req_ep, rep_ep, fs::OP_SIZE, &q) as usize;
-    if size == 0 { return None; }
-    // Phase 2: allocate max(PATH, size) so the path fits, then the server parses
-    // the path and overwrites [0..size] with the file.
-    let cap = core::cmp::max(FS_BUF_PATH_MAX, size);
-    let mut buf = SharedBuffer::create(cap)?;
-    wr_cstr(buf.as_mut_slice(), 0, path);
-    let got = fs_buf_call(req_ep, rep_ep, fs::OP_READ_INTO, &buf) as usize;
-    if got != size { return None; }
-    Some((buf, size))
-}
-
-/// Client: write `data` to `path` on the fs server in ONE stateless dataspace
-/// transfer. Path goes at [0..PATH], data at [PATH..PATH+len]. Returns true if the
-/// whole file was written.
-pub fn fs_write_all(req_ep: u64, rep_ep: u64, _ctl: &mut SharedPage, path: &[u8], data: &[u8]) -> bool {
-    let len = data.len();
-    if len == 0 || path.len() + 1 > FS_BUF_PATH_MAX { return false; }
-    let cap = FS_BUF_PATH_MAX + len;
-    let mut buf = match SharedBuffer::create(cap) { Some(b) => b, None => return false };
-    wr_cstr(buf.as_mut_slice(), 0, path);
-    buf.as_mut_slice()[FS_BUF_PATH_MAX..FS_BUF_PATH_MAX + len].copy_from_slice(data);
-    (fs_buf_call(req_ep, rep_ep, fs::OP_WRITE_FROM, &buf) as usize) == len
-}
-
-/// Server side: map the shared buffer delivered with the current request, of
-/// `buflen` usable bytes, read/write. Thin wrapper over recv_buffer for the
-/// stateless protocol (the length is the request's second word).
-pub fn fs_server_buf(buflen: usize) -> Option<SharedBuffer> {
-    if buflen < FS_BUF_PATH_MAX { return None; }
-    recv_buffer(buflen)
 }
 
 /// A per-client filesystem SESSION (the recommended fs client). Open once against
@@ -1689,35 +1681,63 @@ impl FsSession {
         Some(FsSession { sess })
     }
 
-    /// Read the whole file at `path`. Returns (buffer, len) on success.
+    /// Read the whole file at `path`. Returns (buffer, len) on success. Fails if the
+    /// file does not exist OR is unreadable — both now surfaced as errors (not a
+    /// confusing "size 0"), and a genuinely 0-byte file returns Ok(len 0).
     pub fn read_all(&self, path: &[u8]) -> Option<(SharedBuffer, usize)> {
-        if path.len() + 1 > fs::SESS_HDR { return None; }
-        // Size query.
-        let mut q = SharedBuffer::create(fs::SESS_HDR)?;
+        match self.try_read_all(path) {
+            Ok(v) => Some(v),
+            Err(_) => None,
+        }
+    }
+
+    /// Error-aware `read_all`: `Err(errno)` distinguishes "missing" (ERR_NOENT) from
+    /// "empty" (Ok with len 0) and other failures — the mature-reply path.
+    pub fn try_read_all(&self, path: &[u8]) -> Result<(SharedBuffer, usize), u32> {
+        if path.len() + 1 > fs::SESS_HDR { return Err(fs::ERR_INVAL); }
+        // Size query (error-aware: a missing file is ERR_NOENT, not size 0).
+        let mut q = SharedBuffer::create(fs::SESS_HDR).ok_or(fs::ERR_NOSPC)?;
         wr_cstr(q.as_mut_slice(), 0, path);
-        let size = self.sess.call_buffer(fs::SOP_SIZE, &[], &q) as usize;
-        if size == 0 { return None; }
-        // Read into a buffer: header[0..8]=handle(later), we pass path@0 and the
-        // server opens+reads in one shot for whole-file reads.
+        let size = decode_reply(self.sess.call_buffer(fs::SOP_SIZE, &[], &q))? as usize;
+        // A genuine 0-byte file: return an empty buffer with Ok(0).
         let cap = fs::SESS_HDR + size;
-        let mut buf = SharedBuffer::create(cap)?;
+        let mut buf = SharedBuffer::create(cap).ok_or(fs::ERR_NOSPC)?;
         wr_cstr(buf.as_mut_slice(), 0, path);
-        let got = self.sess.call_buffer(fs::SOP_READ, &[size as u64], &buf) as usize;
-        if got != size { return None; }
+        if size == 0 {
+            return Ok((buf, 0));
+        }
+        let got = decode_reply(self.sess.call_buffer(fs::SOP_READ, &[size as u64], &buf))? as usize;
+        if got != size { return Err(fs::ERR_IO); }
         // Move the payload to the front so callers see bytes [0..size].
         buf.as_mut_slice().copy_within(fs::SESS_HDR..fs::SESS_HDR + size, 0);
-        Some((buf, size))
+        Ok((buf, size))
     }
 
     /// Write `data` to `path`. Returns true if the whole file was written.
     pub fn write_all(&self, path: &[u8], data: &[u8]) -> bool {
+        self.try_write_all(path, data).is_ok()
+    }
+
+    /// Error-aware `write_all`: `Err(errno)` says why (ERR_NOSPC, ERR_ROFS, ...).
+    pub fn try_write_all(&self, path: &[u8], data: &[u8]) -> Result<(), u32> {
         let len = data.len();
-        if len == 0 || path.len() + 1 > fs::SESS_HDR { return false; }
+        if len == 0 || path.len() + 1 > fs::SESS_HDR { return Err(fs::ERR_INVAL); }
         let cap = fs::SESS_HDR + len;
-        let mut buf = match SharedBuffer::create(cap) { Some(b) => b, None => return false };
+        let mut buf = SharedBuffer::create(cap).ok_or(fs::ERR_NOSPC)?;
         wr_cstr(buf.as_mut_slice(), 0, path);
         buf.as_mut_slice()[fs::SESS_HDR..fs::SESS_HDR + len].copy_from_slice(data);
-        (self.sess.call_buffer(fs::SOP_WRITE, &[len as u64], &buf) as usize) == len
+        let wrote = decode_reply(self.sess.call_buffer(fs::SOP_WRITE, &[len as u64], &buf))? as usize;
+        if wrote == len { Ok(()) } else { Err(fs::ERR_NOSPC) }
+    }
+
+    /// Stat a path: Ok(Stat{is_dir,size}) or Err(errno). Distinguishes "missing"
+    /// (Err(NOENT)) from "0-byte file" (Ok size 0) — impossible with the old raw 0.
+    pub fn try_stat(&self, path: &[u8]) -> Result<Stat, u32> {
+        if path.len() + 1 > fs::SESS_HDR { return Err(fs::ERR_INVAL); }
+        let mut q = SharedBuffer::create(fs::SESS_HDR).ok_or(fs::ERR_NOSPC)?;
+        wr_cstr(q.as_mut_slice(), 0, path);
+        let w = decode_reply(self.sess.call_buffer(fs::SOP_STAT, &[], &q))?;
+        Ok(Stat::from_word(w))
     }
 }
 
