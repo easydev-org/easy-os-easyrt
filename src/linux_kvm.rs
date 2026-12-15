@@ -68,6 +68,8 @@ const KVM_SET_SREGS: u64            = ioc(1, 0x84, 312);  // _IOW
 const KVM_RUN: u64                  = ioc(0, 0x80, 0);
 const KVM_IRQ_LINE: u64             = ioc(1, 0x61, 8);    // _IOW (u32 irq + u32 level)
 const KVM_SET_MSRS: u64             = ioc(1, 0x89, 0);    // _IOW (variable)
+const KVM_IRQFD: u64                = ioc(1, 0x76, 32);   // _IOW struct kvm_irqfd{fd,gsi,flags,resamplefd,pad[16]}
+const SYS_EVENTFD2: u64             = 290;
 const KVM_GET_XCRS: u64             = ioc(2, 0xa6, 0);    // _IOR (variable)
 const KVM_SET_XCRS: u64             = ioc(1, 0xa7, 0);    // _IOW (variable)
 
@@ -401,17 +403,42 @@ pub fn exitinfo(slot: u64, which: u64) -> u64 {
     }
 }
 
-/// Assert (level=1) or deassert (level=0) an in-kernel irqchip line (GSI) for slot 0's VM. Used by
-/// the flat backend to deliver virtio-blk completion interrupts: on the microkernel the VMM injects
-/// via VM-entry interrupt-info (VMCS 0x4016), but under flattened KVM that is a shadow field -- the
-/// real delivery is KVM_IRQ_LINE into the KVM_CREATE_IRQCHIP IOAPIC.
-pub fn irq_line(slot: u64, gsi: u32, level: u32) -> u64 {
+/// Deliver a virtio-blk completion interrupt on `gsi` for slot 0's VM. ehyp-kvm MEASURED that
+/// KVM_IRQ_LINE (and KVM_SIGNAL_MSI) does NOT reliably wake a vCPU parked in KVM_RUN; the working
+/// mechanism is an irqfd (an eventfd bound to the GSI at VM setup that KVM itself delivers, waking
+/// the halted vCPU). We lazily register one irqfd per (slot,gsi) on first use, then signal it.
+/// `level` is ignored (irqfd is edge per signal) -- kept for API symmetry.
+static mut IRQFD_KEY: [u64; 4] = [0; 4];
+static mut IRQFD_FD: [i32; 4] = [-1; 4];
+
+pub fn irq_line(slot: u64, gsi: u32, _level: u32) -> u64 {
     unsafe {
         let v = match VCPUS.get(slot as usize) { Some(v) if v.used => v, _ => return u64::MAX };
-        // struct kvm_irq_level { union { __u32 irq; __s32 status; }; __u32 level; } = 8 bytes
-        let mut arg: [u32; 2] = [gsi, level];
-        let r = ioctl(v.vm_fd as u64, KVM_IRQ_LINE, arg.as_mut_ptr() as u64);
-        if r < 0 { return u64::MAX; }
+        // Find or create the irqfd for this (slot,gsi).
+        let key = (slot << 32) | gsi as u64;
+        let mut efd: i32 = -1;
+        let mut i = 0usize;
+        while i < 4 {
+            if IRQFD_KEY[i] == key && IRQFD_FD[i] >= 0 { efd = IRQFD_FD[i]; break; }
+            i += 1;
+        }
+        if efd < 0 {
+            let fd = sys6(SYS_EVENTFD2, 0, 0, 0, 0, 0, 0);
+            if fd < 0 { return u64::MAX; }
+            let mut kf = [0u32; 8];
+            kf[0] = fd as u32; kf[1] = gsi; kf[2] = 0; kf[3] = 0;
+            if ioctl(v.vm_fd as u64, KVM_IRQFD, kf.as_mut_ptr() as u64) < 0 {
+                return u64::MAX;
+            }
+            let mut j = 0usize;
+            while j < 4 {
+                if IRQFD_FD[j] < 0 { IRQFD_KEY[j] = key; IRQFD_FD[j] = fd as i32; efd = fd as i32; break; }
+                j += 1;
+            }
+        }
+        // Signal the eventfd: write 1 (u64) -> KVM injects the GSI and wakes the vCPU.
+        let one: u64 = 1;
+        let _ = sys6(1, efd as u64, (&one as *const u64) as u64, 8, 0, 0, 0); // write(efd, &1, 8)
         0
     }
 }
