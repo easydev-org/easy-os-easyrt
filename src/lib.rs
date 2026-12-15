@@ -869,6 +869,15 @@ pub fn endpoint_named(name: &[u8]) -> Option<u64> {
     cap_objid(r as usize)
 }
 
+/// The capability SLOT (not objid) granted under `name` — for when a service must
+/// RE-GRANT that capability to a child (e.g. an fs test forwarding the fs OPEN
+/// endpoint to workers). `kind_tag`: 0=Endpoint, 1=SharedPage, 3=Region, 4=Notif, 5=Device.
+pub fn cap_slot_named(kind_tag: u64, name: &[u8]) -> Option<usize> {
+    let h = name_hash(name);
+    let r = unsafe { sys::raw4(sys::CAP_FIND_NAME, kind_tag, h, 0, 0) };
+    if r == u64::MAX { None } else { Some(r as usize) }
+}
+
 // ---- Session / RPC abstraction (Genode-style) ----------------------------
 //
 // A `Session` is a typed handle to a service: a pair of endpoints (the service's
