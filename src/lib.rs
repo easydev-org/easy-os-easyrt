@@ -527,10 +527,10 @@ pub fn region_create_scatter(pages: u64) -> Option<usize> {
 /// safe analogue of Genode's Rpc_in_buffer/Rpc_out_buffer. Up to BUFFER_MAX
 /// bytes travel in the multi-word message itself; larger data should use a
 /// shared page (zero-copy) instead.
-pub const BUFFER_MAX: usize = (MSG_WORDS - 1) * 8; // 56 bytes
+pub(crate) const BUFFER_MAX: usize = (MSG_WORDS - 1) * 8; // 56 bytes
 
 #[derive(Clone, Copy)]
-pub struct Buffer {
+pub(crate) struct Buffer {
     data: [u8; BUFFER_MAX],
     len: usize,
 }
@@ -725,8 +725,8 @@ pub(crate) fn map_into(tid: usize, page_slot: usize, va: u64) -> Option<u64> {
 // ============================================================================
 
 /// Fixed VA a child maps its startup page at (must match kernel user::STARTUP_VA).
-pub const STARTUP_VA: u64 = 0x86_0000_0000;
-pub const STARTUP_MAGIC: u64 = 0x5354_4152_5455_5031; // "STARTUP1"
+pub(crate) const STARTUP_VA: u64 = 0x86_0000_0000;
+pub(crate) const STARTUP_MAGIC: u64 = 0x5354_4152_5455_5031; // "STARTUP1"
 const BL_OFF: usize = 1024; // string blob begins here within the page
 
 
@@ -1207,7 +1207,7 @@ pub fn serve_server_session<S: Server>(open_ep: u64, mut srv: S) -> ! {
 /// existing `serve_caps`-style handler run through the unified `Server` core
 /// unchanged. `narrow(op,arg)` handles single-word requests; `wide(op,words,out,
 /// in_cap)` handles multi-word/data requests and may return an output cap slot.
-pub struct FnServer<FN, FC> {
+pub(crate) struct FnServer<FN, FC> {
     pub narrow: FN,
     pub wide: FC,
 }
@@ -1675,9 +1675,9 @@ impl FsSession {
 // with the kernel's endpoint + capability primitives.
 
 /// Opcode a client sends to OPEN a per-client session (high 32 bits).
-pub const OP_OPEN_SESSION: u32 = 0xFFFF_FF00;
+pub(crate) const OP_OPEN_SESSION: u32 = 0xFFFF_FF00;
 /// Opcode a client sends to CLOSE its session (high 32 bits).
-pub const OP_CLOSE_SESSION: u32 = 0xFFFF_FF01;
+pub(crate) const OP_CLOSE_SESSION: u32 = 0xFFFF_FF01;
 
 /// The maximum number of simultaneous per-client sessions a server tracks.
 pub const MAX_SESSIONS: usize = 16;
@@ -1686,7 +1686,7 @@ pub const MAX_SESSIONS: usize = 16;
 /// requests on, the id it handed the client, and a per-session opaque state word
 /// the server may use to key client context.
 #[derive(Clone, Copy)]
-pub struct SessionSlot {
+pub(crate) struct SessionSlot {
     pub ep: u64,
     pub id: u64,
     pub state: u64,
@@ -1913,7 +1913,7 @@ impl SessionTable {
 
 // ---- vDSO-style clock page (READ-only, mapped at a fixed VA by the kernel) ----
 /// Fixed user VA where the kernel maps the read-only clock page.
-pub const CLOCK_VA: u64 = 0x80_2000_0000;
+pub(crate) const CLOCK_VA: u64 = 0x80_2000_0000;
 
 #[repr(C)]
 struct ClockPage {
