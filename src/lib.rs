@@ -91,6 +91,8 @@ pub mod sys {
     pub const CALL_TIMEOUT: u64 = 120; // (send_ep, reply_ep, word, ticks) -> reply|u64::MAX
     pub const CALL_STATUS: u64 = 121;  // why the last Call returned: 0 ok, 1 peer-died, 2 timeout
     pub const TASK_ALIVE: u64 = 122;   // is task rdi alive? -> 1/0 (session liveness)
+    pub const NOTIFY_TRY: u64 = 123;   // non-blocking: take notification slot rdi's pending bits -> bits
+    pub const TASK_STATE: u64 = 124;   // raw task rdi state: 0 unused,1 runnable,2 blocked,3 dead,4 faulted
     pub const TICKS_RUN: u64 = 94;
     pub const MAP_FRAME: u64 = 92;
 
@@ -331,6 +333,24 @@ pub fn call_checked(send_ep: u64, reply_ep: u64, word: u64, timeout_ticks: u64) 
 /// client crashed without sending CLOSE (no leaked session slots).
 pub fn task_alive(tid: usize) -> bool {
     (unsafe { sys::raw3(sys::TASK_ALIVE, tid as u64, 0, 0) }) == 1
+}
+
+/// Raw task state: 0 unused, 1 runnable, 2 blocked, 3 dead, 4 faulted. A supervisor
+/// uses this to tell a faulted (restartable) service from a cleanly-dead one.
+pub fn task_state(tid: usize) -> u8 {
+    (unsafe { sys::raw3(sys::TASK_STATE, tid as u64, 0, 0) }) as u8
+}
+pub const TASK_UNUSED: u8 = 0;
+pub const TASK_RUNNABLE: u8 = 1;
+pub const TASK_BLOCKED: u8 = 2;
+pub const TASK_DEAD: u8 = 3;
+pub const TASK_FAULTED: u8 = 4;
+
+/// Non-blocking notification consume: the pending bits on the Notification cap in
+/// `notif_slot`, or 0 if none. Lets a supervisor poll for faults in its own loop
+/// (alongside non-blocking endpoint receives) instead of blocking on one source.
+pub fn notify_try(notif_slot: usize) -> u64 {
+    unsafe { sys::raw3(sys::NOTIFY_TRY, notif_slot as u64, 0, 0) }
 }
 
 /// seL4-style Call carrying ONE input capability + the op word, returns the reply
