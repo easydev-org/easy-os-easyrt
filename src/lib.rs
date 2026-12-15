@@ -1701,9 +1701,13 @@ impl ClientSession {
         let ep = cap_objid(sess_slot as usize)?;
         Some(ClientSession { id, ep, reply_ep })
     }
-    /// One RPC to the session endpoint (op in high 32, arg in low 32).
+    /// One RPC to the session endpoint. Wire = [op, arg] (op is word0, arg word1)
+    /// so it matches the dataspace request encoding ([op, ..., buflen]).
     pub fn rpc(&self, op: u32, arg: u32) -> u64 {
-        call(self.ep, self.reply_ep, pack(op, arg))
+        let mut out = [0u64; 1];
+        let inw = [op as u64, arg as u64];
+        let _ = Session::new(self.ep, self.reply_ep).rpc_v_caps(op, &inw[1..], &[], &mut out, &mut []);
+        out[0]
     }
     /// From a shared control page the client filled, issue a dataspace RPC that
     /// carries a buffer capability (zero-copy), on this session.
@@ -1829,18 +1833,27 @@ impl SessionTable {
     {
         for i in 0..MAX_SESSIONS {
             if !self.sessions[i].live { continue; }
-            let mut w = [0u64; 1];
-            if recvv_nb(self.sessions[i].ep, &mut w) == 0 { continue; }
-            let op = unpack_op(w[0]);
-            let arg = unpack_arg(w[0]);
+            // Receive up to MSG_WORDS: [op, word1, ..., buflen] (call_buffer appends
+            // the buffer length as the LAST word; a plain rpc has [op, arg]).
+            let mut w = [0u64; MSG_WORDS];
+            let n = recvv_nb(self.sessions[i].ep, &mut w);
+            if n == 0 { continue; }
+            let op = w[0] as u32;
             if op == OP_CLOSE_SESSION {
                 self.sessions[i].live = false;
                 let _ = reply(0);
-                return Some((i, op, arg));
+                return Some((i, op, 0));
             }
-            // A buffer capability, if delivered, becomes this request's dataspace.
+            // A buffer capability, if delivered, is the request's dataspace; its
+            // usable length is the trailing word. Otherwise `arg` is word[1].
             let cap_slot = last_cap_slot();
-            let buf = if cap_slot >= 0 { recv_buffer(arg as usize) } else { None };
+            let (buf, arg) = if cap_slot >= 0 {
+                let buflen = w[n - 1] as u32;
+                (recv_buffer(buflen as usize), buflen)
+            } else {
+                let arg = if n >= 2 { w[1] as u32 } else { 0 };
+                (None, arg)
+            };
             match handler(i, &mut self.sessions[i], op, arg, buf) {
                 Some(rep) => { let _ = reply(rep); }
                 None => { self.sessions[i].live = false; let _ = reply(0); }
