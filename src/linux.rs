@@ -55,6 +55,14 @@ const SYS_SENDMSG: u64 = 46;   // A5: send an fd to a held child (SCM_RIGHTS)
 const SYS_RECVMSG: u64 = 47;   // A5: receive an fd from the parent
 const SYS_POLL: u64 = 7;       // A5: block a held child until the parent releases it
 const SYS_LSEEK: u64 = 8;
+// A7: host TCP sockets (netstack-over-host-sockets backend)
+const SYS_SOCKET: u64 = 41;    // socket(domain, type, protocol)
+const SYS_CONNECT: u64 = 42;   // connect(fd, sockaddr*, len)
+const SYS_BIND: u64 = 49;
+const SYS_LISTEN: u64 = 50;
+const SYS_ACCEPT: u64 = 43;
+const SYS_SENDTO: u64 = 44;    // send(fd, buf, len, flags)
+const SYS_RECVFROM: u64 = 45;  // recv(fd, buf, len, flags)
 
 const AF_UNIX: u64 = 1;
 const SOCK_SEQPACKET: u64 = 5;
@@ -1147,6 +1155,51 @@ pub fn host_size(fd: u64) -> u64 {
     if r != 0 { return 0; }
     u64::from_le_bytes([st[48], st[49], st[50], st[51], st[52], st[53], st[54], st[55]])
 }
+
+// ---- A7: HOST TCP SOCKETS — netstack over host sockets ---------------------
+//
+// A real easyos TCP terminal client (e::tcp_open/write/read) speaks a length-only
+// RPC protocol; on the microkernel a userspace netstack service backs it with
+// smoltcp + virtio-net. In base-linux the equivalent service backs the SAME
+// protocol with a REAL Linux socket — so the client runs unmodified and traffic
+// actually leaves the machine. These are the host-socket primitives it uses.
+
+const AF_INET: u64 = 2;
+const SOCK_STREAM: u64 = 1;
+const SOCK_CLOEXEC: u64 = 0x80000;
+
+/// Dotted IPv4 + port -> a packed `sockaddr_in` (16 bytes) in `out`, returns len.
+pub fn inet_addr(ip: [u8; 4], port: u16, out: &mut [u8; 16]) {
+    out[0] = AF_INET as u8; out[1] = 0;
+    out[2] = (port >> 8) as u8; out[3] = (port & 0xff) as u8; // sin_port BE
+    out[4] = ip[0]; out[5] = ip[1]; out[6] = ip[2]; out[7] = ip[3]; // sin_addr BE
+    for k in 8..16 { out[k] = 0; }
+}
+
+/// Create a TCP (SOCK_STREAM) socket; returns fd or None.
+pub fn host_tcp_socket() -> Option<u64> {
+    let r = unsafe { sc6(SYS_SOCKET, AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0, 0, 0, 0) };
+    if r < 0 { None } else { Some(r as u64) }
+}
+
+/// Connect TCP `fd` to the packed sockaddr in `sa[..l]`. Returns true on success.
+pub fn host_connect(fd: u64, sa: &[u8; 16]) -> bool {
+    unsafe { sc6(SYS_CONNECT, fd, sa.as_ptr() as u64, 16, 0, 0, 0) == 0 }
+}
+
+/// Non-blocking send/recv on a TCP fd. Returns bytes transferred (0 = would block /
+/// closed / error). `recv` with flags=0 blocks; we use MSG_DONTWAIT (0x40) so the
+/// terminal loop stays responsive like netstack's non-blocking poll.
+pub fn host_send(fd: u64, buf: &[u8]) -> usize {
+    let r = unsafe { sc6(SYS_SENDTO, fd, buf.as_ptr() as u64, buf.len() as u64, 0x4000 /*MSG_NOSIGNAL*/, 0, 0) };
+    if r <= 0 { 0 } else { r as usize }
+}
+pub fn host_recv(fd: u64, buf: &mut [u8]) -> usize {
+    let r = unsafe { sc6(SYS_RECVFROM, fd, buf.as_mut_ptr() as u64, buf.len() as u64, 0x40 /*MSG_DONTWAIT*/, 0, 0) };
+    if r <= 0 { 0 } else { r as usize }
+}
+pub fn host_close(fd: u64) { unsafe { sc1(SYS_CLOSE, fd); } }
+
 
 // ---- Freestanding mem/panic symbols (no libc, no compiler_builtins mem) ------
 // A `-nostdlib` Linux binary that uses slices/arrays references `memcpy`,
