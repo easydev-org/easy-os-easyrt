@@ -165,8 +165,8 @@ const RUN_UNION: usize = 32;
 //   x86_rdmsr: status(u32@0), data(u64@4), index(u32@12)
 //   x86_wrmsr: status(u32@0), data(u64@4), index(u32@12)
 
-const KVM_GET_SUPPORTED_CPUID: u64 = ioc(3, 0x05, 0); // _IOWR
-const KVM_SET_CPUID2: u64 = ioc(1, 0x90, 0);          // _IOW (variable len)
+const KVM_GET_SUPPORTED_CPUID: u64 = ioc(3, 0x05, 8); // _IOWR, sizeof(struct kvm_cpuid2) = 8 (nent+pad)
+const KVM_SET_CPUID2: u64 = ioc(1, 0x90, 8);          // _IOW, sizeof(struct kvm_cpuid2) = 8
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -261,11 +261,15 @@ pub fn set_cpuid_policy(f: CpuidPolicyFn) { unsafe { CPUID_POLICY = Some(f); } }
 
 /// Install the VMM's CPUID policy onto a freshly-created vCPU: fetch KVM's supported CPUID,
 /// run every entry through the policy, and KVM_SET_CPUID2 the result.
-fn install_cpuid_policy(vcpu_fd: i32) {
+fn install_cpuid_policy(kvm_fd: i32, vcpu_fd: i32) {
     let policy = unsafe { CPUID_POLICY };
     let mut buf = unsafe { core::mem::zeroed::<KvmCpuid2>() };
     buf.nent = MAX_CPUID_ENTRIES as u32;
-    if unsafe { ioctl(0, KVM_GET_SUPPORTED_CPUID, &mut buf as *mut _ as u64) } < 0 { return; }
+    // KVM_GET_SUPPORTED_CPUID is a *system* ioctl: it must be issued on the /dev/kvm fd.
+    // (Issuing it on fd 0 made it fail, so KVM_SET_CPUID2 never ran and the vCPU kept the
+    // kernel's default CPUID -- which does not advertise the long-mode feature set the guest's
+    // `wrmsr EFER(LME)` requires, so that write #GPs -> triple fault.)
+    if unsafe { ioctl(kvm_fd as u64, KVM_GET_SUPPORTED_CPUID, &mut buf as *mut _ as u64) } < 0 { return; }
     let n = buf.nent as usize;
     if let Some(p) = policy {
         let mut i = 0usize;
@@ -303,7 +307,7 @@ pub fn create() -> u64 {
         VCPUS[slot].vcpu_fd = vcpu as i32;
         VCPUS[slot].run = run as *mut u8;
         VCPUS[slot].run_size = sz as usize;
-        install_cpuid_policy(vcpu as i32);
+        install_cpuid_policy(kvm as i32, vcpu as i32);
         slot as u64
     }
 }
@@ -668,10 +672,6 @@ pub fn run(slot: u64) -> u64 {
             if ioctl(v.vcpu_fd as u64, KVM_GET_SREGS, &mut s as *mut _ as u64) < 0 { return u64::MAX; }
             apply_shadow_sregs(v, &mut s);
             set_xcr0(v.vcpu_fd as u64);
-            // Pre-seed EFER with LME|LMA (like the working kvm setup_long_mode) so the guest's
-            // "rdmsr EFER; bts LME; wrmsr" is an idempotent write KVM accepts (writing LME from 0
-            // in this nested setup faults). 0xc0000080 = IA32_EFER.
-            let _ = kvm_set_msr(v.vcpu_fd as u64, 0xc000_0080, 0x500);
             // Enter exactly like the proven ehyp-kvm setup_long_mode: identity page tables at
             // 0x9000 (Firecracker layout) and CR3=0x9000, so the bzImage decompressor/startup_64
             // sees the same initial paging the working kvm path provides.
