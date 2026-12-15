@@ -41,7 +41,7 @@ mod sysnr {
     pub const SYS_POLL: u64 = 7; pub const SYS_LSEEK: u64 = 8; pub const SYS_SOCKET: u64 = 41;
     pub const SYS_CONNECT: u64 = 42; pub const SYS_BIND: u64 = 49; pub const SYS_LISTEN: u64 = 50;
     pub const SYS_ACCEPT: u64 = 43; pub const SYS_SENDTO: u64 = 44; pub const SYS_RECVFROM: u64 = 45;
-    pub const SYS_GETPID: u64 = 39; pub const SYS_CLONE: u64 = 56; pub const SYS_EXECVE: u64 = 59;
+    pub const SYS_GETPID: u64 = 39; pub const SYS_FCNTL: u64 = 72; pub const SYS_CLONE: u64 = 56; pub const SYS_EXECVE: u64 = 59;
     pub const SYS_MEMFD_CREATE: u64 = 319;
     pub const SYS_CLOCK_GETTIME: u64 = 228;
     pub const SYS_AT_EMPTY_PATH: u64 = 0x1000;
@@ -60,7 +60,7 @@ mod sysnr {
     pub const SYS_POLL: u64 = 73; pub const SYS_LSEEK: u64 = 62; pub const SYS_SOCKET: u64 = 198;
     pub const SYS_CONNECT: u64 = 203; pub const SYS_BIND: u64 = 200; pub const SYS_LISTEN: u64 = 201;
     pub const SYS_ACCEPT: u64 = 202; pub const SYS_SENDTO: u64 = 206; pub const SYS_RECVFROM: u64 = 207;
-    pub const SYS_GETPID: u64 = 172; pub const SYS_CLONE: u64 = 220; pub const SYS_EXECVE: u64 = 221;
+    pub const SYS_GETPID: u64 = 172; pub const SYS_FCNTL: u64 = 25; pub const SYS_CLONE: u64 = 220; pub const SYS_EXECVE: u64 = 221;
     pub const SYS_MEMFD_CREATE: u64 = 279;
     pub const SYS_CLOCK_GETTIME: u64 = 113;
     pub const SYS_AT_EMPTY_PATH: u64 = 0x1000;
@@ -874,7 +874,9 @@ unsafe fn child_hold(mfd: u64, ctrl: u64) -> ! {
     // exec the image via /proc/self/fd/<mfd>
     let argv: [u64; 1] = [0];
     let envp: [u64; 1] = [0];
-    sc6(SYS_EXECVEAT, mfd, 0, argv.as_ptr() as u64, envp.as_ptr() as u64, SYS_AT_EMPTY_PATH, 0);
+    // AT_EMPTY_PATH requires a valid (empty) pathname pointer, not NULL (NULL => EFAULT).
+    let empty: [u8; 1] = [0];
+    sc6(SYS_EXECVEAT, mfd, empty.as_ptr() as u64, argv.as_ptr() as u64, envp.as_ptr() as u64, SYS_AT_EMPTY_PATH, 0);
     // fallback: /proc/self/fd path
     let mut path = [0u8; 32];
     let pre = b"/proc/self/fd/";
@@ -1052,7 +1054,7 @@ pub fn adopt() {
 
 /// Is `fd` open in this process? (fcntl F_GETFD returns >=0 if so.)
 unsafe fn fd_valid(fd: u64) -> bool {
-    sc3(72 /*fcntl*/, fd, 1 /*F_GETFD*/, 0) >= 0
+    sc3(SYS_FCNTL, fd, 1 /*F_GETFD*/, 0) >= 0
 }
 /// Best-effort length of a region fd (its original mmap size is not derivable
 /// from the fd, so a spawned image re-mmaps on demand; report the page count via
