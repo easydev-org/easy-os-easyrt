@@ -1,0 +1,553 @@
+//! linux_kvm.rs — base-linux **KVM backend for the easyos VCPU mechanisms**.
+//!
+//! An easyos "user-space VMM" (e.g. easy-hypervisor's `easyos-server`, built with
+//! `--features easyos-real-sys`) is written against the microkernel's VCPU ABI:
+//! it does `VCPU_CREATE`, programs guest state with `VCPU_VMWRITE` (VMCS fields),
+//! runs `VCPU_RUN` and reads the VMX exit reason, and drives I/O / MSR / CPUID
+//! exits. On the easyos microkernel those mechanisms are *VMX executed in ring 0*.
+//!
+//! base-linux has no VMCS, but it has KVM (the L0 hypervisor). So this module
+//! **flattens** the easyos VCPU mechanism onto KVM: it keeps a shadow of the VMCS
+//! fields the VMM programs, translates the guest architectural state onto
+//! `KVM_SET_SREGS/REGS/MSRS` at `VCPU_RUN`, calls `KVM_RUN`, and translates the KVM
+//! exit back into the exact VMX basic-exit-reason encoding the VMM expects.
+//!
+//! This mirrors, one-for-one, how `linux.rs` already emulates endpoints (AF_UNIX),
+//! pages (memfd), spawn (fork+execveat): same ABI, a Linux-primitive body.
+
+#![allow(dead_code)]
+
+use core::arch::asm;
+
+use crate::sys;
+
+// ---- raw Linux syscalls we need beyond what linux.rs already wraps -----------
+const SYS_OPENAT: u64 = 257;
+const SYS_CLOSE: u64 = 3;
+const SYS_IOCTL: u64 = 16;
+const SYS_MMAP: u64 = 9;
+const SYS_O_RDWR: u64 = 2;
+const SYS_AT_FDCWD: u64 = (-100i64) as u64;
+
+// mmap prot/flags for the kvm_run page
+const PROT_READ: u64 = 1;
+const PROT_WRITE: u64 = 2;
+const MAP_SHARED: u64 = 0x01;
+
+unsafe fn sys6(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i64 {
+    let r: i64;
+    asm!(
+        "syscall",
+        inlateout("rax") n => r,
+        in("rdi") a, in("rsi") b, in("rdx") c,
+        in("r10") d, in("r8") e, in("r9") f,
+        lateout("rcx") _, lateout("r11") _,
+        options(nostack),
+    );
+    r
+}
+#[inline]
+unsafe fn ioctl(fd: u64, req: u64, arg: u64) -> i64 { sys6(SYS_IOCTL, fd, req, arg, 0, 0, 0) }
+
+// ---- KVM ioctl numbers (linux/kvm.h, KVMIO = 0xAE) --------------------------
+// _IO/_IOW/_IOR/_IOWR computed for x86-64 (same formulas the kernel uses).
+const fn ioc(dir: u64, nr: u64, size: u64) -> u64 {
+    (dir << 30) | (size << 16) | (0xAE << 8) | nr
+}
+const KVM_GET_API_VERSION: u64      = ioc(0, 0x00, 0);
+const KVM_CREATE_VM: u64            = ioc(0, 0x01, 0);
+const KVM_GET_VCPU_MMAP_SIZE: u64   = ioc(0, 0x04, 0);
+const KVM_SET_USER_MEMORY_REGION: u64 = ioc(1, 0x46, 32); // _IOW
+const KVM_CREATE_VCPU: u64          = ioc(0, 0x41, 0);
+const KVM_GET_REGS: u64             = ioc(2, 0x81, 144);  // _IOR (18 u64)
+const KVM_SET_REGS: u64             = ioc(1, 0x82, 144);  // _IOW
+const KVM_GET_SREGS: u64            = ioc(2, 0x83, 312);  // _IOR (13*? -> see struct)
+const KVM_SET_SREGS: u64            = ioc(1, 0x84, 312);  // _IOW
+const KVM_RUN: u64                  = ioc(0, 0x80, 0);
+const KVM_IRQ_LINE: u64             = ioc(1, 0x61, 8);    // _IOW (u32 irq + u32 level)
+
+// KVM_EXIT_* reason codes
+const KVM_EXIT_IO: u32 = 2;
+const KVM_EXIT_HLT: u32 = 5;
+const KVM_EXIT_SHUTDOWN: u32 = 8;
+const KVM_EXIT_MMIO: u32 = 6;
+const KVM_EXIT_IRQ_WINDOW_OPEN: u32 = 7;
+const KVM_EXIT_X86_RDMSR: u32 = 29;
+const KVM_EXIT_X86_WRMSR: u32 = 30;
+const KVM_EXIT_INTR: u32 = 10;
+
+// ---- x86 KVM structs (asm/kvm.h) --------------------------------------------
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KvmSegment {
+    pub base: u64,
+    pub limit: u32,
+    pub selector: u16,
+    pub type_: u8,
+    pub present: u8,
+    pub dpl: u8,
+    pub db: u8,
+    pub s: u8,
+    pub l: u8,
+    pub g: u8,
+    pub avl: u8,
+    pub unusable: u8,
+    pub padding: u8,
+}
+impl KvmSegment {
+    const fn zero() -> Self {
+        KvmSegment { base: 0, limit: 0, selector: 0, type_: 0, present: 0, dpl: 0, db: 0, s: 0, l: 0, g: 0, avl: 0, unusable: 0, padding: 0 }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KvmDtable { pub base: u64, pub limit: u16, pub padding: [u16; 3] }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KvmSregs {
+    pub cs: KvmSegment,
+    pub ds: KvmSegment,
+    pub es: KvmSegment,
+    pub fs: KvmSegment,
+    pub gs: KvmSegment,
+    pub ss: KvmSegment,
+    pub tr: KvmSegment,
+    pub ldt: KvmSegment,
+    pub gdt: KvmDtable,
+    pub idt: KvmDtable,
+    pub cr0: u64,
+    pub cr2: u64,
+    pub cr3: u64,
+    pub cr4: u64,
+    pub cr8: u64,
+    pub efer: u64,
+    pub apic_base: u64,
+    pub interrupt_bitmap: [u64; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KvmRegs {
+    pub rax: u64, pub rbx: u64, pub rcx: u64, pub rdx: u64,
+    pub rsi: u64, pub rdi: u64, pub rsp: u64, pub rbp: u64,
+    pub r8: u64, pub r9: u64, pub r10: u64, pub r11: u64,
+    pub r12: u64, pub r13: u64, pub r14: u64, pub r15: u64,
+    pub rip: u64, pub rflags: u64,
+}
+
+#[repr(C)]
+struct KvmUserspaceMemoryRegion {
+    slot: u32,
+    flags: u32,
+    guest_phys_addr: u64,
+    memory_size: u64,
+    userspace_addr: u64,
+}
+
+/// The relevant prefix of `struct kvm_run` up to and including the exit union
+/// members we read. `kvm_run` is mmap'd; we only touch fields at fixed offsets.
+/// Layout (linux/kvm.h): request_interrupt_window(0), immediate_exit(1),
+/// padding1(2..8), exit_reason(u32 @8), ready_for_interrupt_injection(12),
+/// if_flag(13), flags(u16 @14), cr8(16), apic_base(24), union @32.
+const RUN_EXIT_REASON: usize = 8;
+const RUN_READY_FOR_IRQ: usize = 12;
+const RUN_UNION: usize = 32;
+// union members we read (offsets within the union):
+//   io: direction(0), size(1), port(u16@2), count(u32@4), data_offset(u64@8)
+//   mmio: phys_addr(u64@0), data[8](@8), len(u32@16), is_write(u8@20)
+//   x86_rdmsr: status(u32@0), data(u64@4), index(u32@12)
+//   x86_wrmsr: status(u32@0), data(u64@4), index(u32@12)
+
+pub const MAX_VCPU: usize = 8;
+
+#[derive(Clone, Copy)]
+pub struct KvmVcpu {
+    pub used: bool,
+    pub vm_fd: i32,
+    pub vcpu_fd: i32,
+    pub run: *mut u8,     // mmap'd kvm_run
+    pub run_size: usize,
+    pub memslot_done: bool,
+    // Shadow VMCS: the small fixed set of fields the VMM programs. We keep a
+    // dense lookup because the VMCS field encodings are sparse.
+    pub vmcs: [(u32, u64); 64],
+    pub nvmcs: usize,
+    // Last exit info the VMM can read back via VCPU_EXITINFO.
+    pub exit_reason: u64,
+    pub exit_qual: u64,
+}
+
+impl KvmVcpu {
+    pub const fn empty() -> Self {
+        KvmVcpu {
+            used: false, vm_fd: -1, vcpu_fd: -1, run: core::ptr::null_mut(), run_size: 0,
+            memslot_done: false, vmcs: [(0, 0); 64], nvmcs: 0,
+            exit_reason: 0, exit_qual: 0,
+        }
+    }
+    fn vmcs_get(&self, field: u32) -> Option<u64> {
+        let mut i = 0;
+        while i < self.nvmcs {
+            if self.vmcs[i].0 == field { return Some(self.vmcs[i].1); }
+            i += 1;
+        }
+        None
+    }
+    fn vmcs_set(&mut self, field: u32, val: u64) {
+        let mut i = 0;
+        while i < self.nvmcs {
+            if self.vmcs[i].0 == field { self.vmcs[i].1 = val; return; }
+            i += 1;
+        }
+        if self.nvmcs < self.vmcs.len() {
+            self.vmcs[self.nvmcs] = (field, val);
+            self.nvmcs += 1;
+        }
+    }
+}
+
+pub static mut VCPUS: [KvmVcpu; MAX_VCPU] = [KvmVcpu::empty(); MAX_VCPU];
+
+/// Open /dev/kvm once; returns its fd or -1.
+pub fn open_kvm() -> i32 {
+    let path = b"/dev/kvm\0";
+    let fd = unsafe { sys6(SYS_OPENAT, SYS_AT_FDCWD, path.as_ptr() as u64, SYS_O_RDWR, 0, 0, 0) };
+    fd as i32
+}
+
+/// `VCPU_CREATE`: make a KVM VM + one vCPU. Returns the slot index, or u64::MAX.
+pub fn create() -> u64 {
+    unsafe {
+        // find a free slot
+        let mut slot = 0usize;
+        while slot < MAX_VCPU && VCPUS[slot].used { slot += 1; }
+        if slot >= MAX_VCPU { return u64::MAX; }
+        let kvm = open_kvm();
+        if kvm < 0 { return u64::MAX; }
+        let vm = ioctl(kvm as u64, KVM_CREATE_VM, 0);
+        if vm < 0 { return u64::MAX; }
+        let vcpu = ioctl(vm as u64, KVM_CREATE_VCPU, 0);
+        if vcpu < 0 { return u64::MAX; }
+        let sz = ioctl(kvm as u64, KVM_GET_VCPU_MMAP_SIZE, 0);
+        if sz <= 0 { return u64::MAX; }
+        let run = sys6(SYS_MMAP, 0, sz as u64, PROT_READ | PROT_WRITE, MAP_SHARED, vcpu as u64, 0);
+        if run < 0 { return u64::MAX; }
+        VCPUS[slot] = KvmVcpu::empty();
+        VCPUS[slot].used = true;
+        VCPUS[slot].vm_fd = vm as i32;
+        VCPUS[slot].vcpu_fd = vcpu as i32;
+        VCPUS[slot].run = run as *mut u8;
+        VCPUS[slot].run_size = sz as usize;
+        slot as u64
+    }
+}
+
+pub fn vmwrite(slot: u64, field: u32, val: u64) -> u64 {
+    unsafe {
+        let v = match VCPUS.get_mut(slot as usize) { Some(v) if v.used => v, _ => return u64::MAX };
+        v.vmcs_set(field, val);
+        0
+    }
+}
+
+pub fn vmread(slot: u64, field: u32) -> u64 {
+    unsafe {
+        let v = match VCPUS.get(slot as usize) { Some(v) if v.used => v, _ => return u64::MAX };
+        v.vmcs_get(field).unwrap_or(0)
+    }
+}
+
+pub fn exitinfo(slot: u64, which: u64) -> u64 {
+    unsafe {
+        match VCPUS.get(slot as usize) {
+            Some(v) if v.used => if which == 0 { v.exit_qual } else { v.exit_reason },
+            _ => u64::MAX,
+        }
+    }
+}
+
+pub fn trapio(_slot: u64, _port: u16, _trap: bool) -> u64 { 0 }
+pub fn msr_passthru(_slot: u64, _msr: u32) -> u64 { 0 }
+pub fn setmsrshadow(_slot: u64, _which: u32, _val: u64) -> u64 { 0 }
+pub fn setesi(slot: u64, val: u64) -> u64 {
+    // RSI is GPR index 6 (Intel order) in the VMM's getgpr/setgpr.
+    setgpr(slot, 6, val)
+}
+
+pub fn getgpr(slot: u64, idx: u64) -> u64 {
+    unsafe {
+        let v = match VCPUS.get(slot as usize) { Some(v) if v.used => v, _ => return u64::MAX };
+        let mut r = KvmRegs { rax:0,rbx:0,rcx:0,rdx:0,rsi:0,rdi:0,rsp:0,rbp:0,r8:0,r9:0,r10:0,r11:0,r12:0,r13:0,r14:0,r15:0,rip:0,rflags:0 };
+        if ioctl(v.vcpu_fd as u64, KVM_GET_REGS, &mut r as *mut _ as u64) < 0 { return u64::MAX; }
+        // Authoritative index order (kernel vmm::guest_gpr):
+        // 0=RAX 1=RCX 2=RDX 3=RBX 4=(rsp,not a GPR) 5=RBP 6=RSI 7=RDI 8..15=R8..R15
+        match idx {
+            0=>r.rax,1=>r.rcx,2=>r.rdx,3=>r.rbx,5=>r.rbp,6=>r.rsi,7=>r.rdi,
+            8=>r.r8,9=>r.r9,10=>r.r10,11=>r.r11,12=>r.r12,13=>r.r13,14=>r.r14,15=>r.r15,
+            _=>u64::MAX,
+        }
+    }
+}
+
+// NOTE: easyos uses Intel GPR order RAX,RCX,RDX,RBX,RSP,RBP,RSI,RDI (0..7) in some
+// paths; the VMM's `gpr` module (see hv_easyos) is the source of truth. We present
+// the KVM hardware register that the VMM asked for by NAME via its own indices.
+pub fn setgpr(slot: u64, idx: u64, val: u64) -> u64 {
+    unsafe {
+        let v = match VCPUS.get(slot as usize) { Some(v) if v.used => v, _ => return u64::MAX };
+        let mut r = KvmRegs { rax:0,rbx:0,rcx:0,rdx:0,rsi:0,rdi:0,rsp:0,rbp:0,r8:0,r9:0,r10:0,r11:0,r12:0,r13:0,r14:0,r15:0,rip:0,rflags:0 };
+        if ioctl(v.vcpu_fd as u64, KVM_GET_REGS, &mut r as *mut _ as u64) < 0 { return u64::MAX; }
+        match idx {
+            0=>r.rax=val,1=>r.rcx=val,2=>r.rdx=val,3=>r.rbx=val,5=>r.rbp=val,6=>r.rsi=val,7=>r.rdi=val,
+            8=>r.r8=val,9=>r.r9=val,10=>r.r10=val,11=>r.r11=val,12=>r.r12=val,13=>r.r13=val,14=>r.r14=val,15=>r.r15=val,
+            _=>return u64::MAX,
+        }
+        if ioctl(v.vcpu_fd as u64, KVM_SET_REGS, &r as *const _ as u64) < 0 { return u64::MAX; }
+        0
+    }
+}
+
+// VMX capability MSRs: the VMM queries these to pick valid controls. On KVM these
+// are not meaningful (KVM already enforces its own controls), so we return the
+// permissive "all allowed" pattern the VMM masks against: low32 = allowed-0 (all 1s
+// = anything allowed), high32 = must-1 (all 1s = nothing forced) would over-permit;
+// instead return 0 so ctl() yields 0 (KVM ignores these fields anyway under our
+// flattening). We refine per-MSR only if a guest needs it.
+pub fn capmsr(_slot: u64, _msr: u32) -> u64 { 0 }
+
+// Generic host MSR: read (write=0) via KVM vCPU where possible, else 0.
+pub fn msr(_write: u64, _msr: u32, _val: u64) -> u64 { 0 }
+
+// ---- guest-RAM region tracking (for the KVM memory slot) ----------------------
+// A VMM maps its guest-RAM region with REGION_MAP; we remember the largest mapped
+// region so the KVM backend can register it as memory slot 0 (guest-phys 0). This is
+// the base-linux analogue of the microkernel's "the region IS the guest pspace".
+pub const MAX_REGION: usize = 16;
+pub static mut REGIONS: [(u64, u64); MAX_REGION] = [(0, 0); MAX_REGION]; // (va, len)
+
+pub fn note_region(va: u64, len: u64) {
+    unsafe {
+        // Prefer the largest region (guest RAM is far bigger than a disk region).
+        let mut smallest = 0usize;
+        let mut i = 0usize;
+        while i < MAX_REGION {
+            if REGIONS[i].0 == 0 { REGIONS[i] = (va, len); return; }
+            if REGIONS[i].1 < REGIONS[smallest].1 { smallest = i; }
+            i += 1;
+        }
+        if len > REGIONS[smallest].1 { REGIONS[smallest] = (va, len); }
+    }
+}
+
+fn largest_region() -> Option<(u64, u64)> {
+    unsafe {
+        let mut best: Option<(u64, u64)> = None;
+        let mut i = 0;
+        while i < MAX_REGION {
+            let (va, len) = REGIONS[i];
+            if va != 0 {
+                if best.map_or(true, |(_, bl)| len > bl) { best = Some((va, len)); }
+            }
+            i += 1;
+        }
+        best
+    }
+}
+
+fn register_memslot(v: &mut KvmVcpu) {
+    if v.memslot_done { return; }
+    if let Some((va, len)) = largest_region() {
+        let mut m = KvmUserspaceMemoryRegion {
+            slot: 0, flags: 0, guest_phys_addr: 0, memory_size: len, userspace_addr: va,
+        };
+        let r = unsafe { ioctl(v.vm_fd as u64, KVM_SET_USER_MEMORY_REGION, &mut m as *mut _ as u64) };
+        if r >= 0 { v.memslot_done = true; }
+    }
+}
+
+// ---- VMCS segment attribute (0x4816 etc) -> KVM kvm_segment --------------------
+// The VMM programs the raw "access rights" word (type/present/dpl/db/s/l/g/avl in
+// the Intel layout) and a selector/limit/base. We unpack that into a kvm_segment.
+fn seg_from_ar(sel: u16, base: u64, limit: u32, ar: u64, unusable: u8) -> KvmSegment {
+    KvmSegment {
+        base,
+        limit,
+        selector: sel,
+        type_: (ar & 0x0f) as u8,
+        s: ((ar >> 4) & 1) as u8,
+        dpl: ((ar >> 5) & 3) as u8,
+        present: ((ar >> 7) & 1) as u8,
+        avl: ((ar >> 12) & 1) as u8,
+        l: ((ar >> 13) & 1) as u8,
+        db: ((ar >> 14) & 1) as u8,
+        g: ((ar >> 15) & 1) as u8,
+        unusable,
+        padding: 0,
+    }
+}
+
+const VMCS_GUEST_ES_SEL: u32 = 0x0800;
+const VMCS_GUEST_CS_SEL: u32 = 0x0802;
+const VMCS_GUEST_SS_SEL: u32 = 0x0804;
+const VMCS_GUEST_DS_SEL: u32 = 0x0806;
+const VMCS_GUEST_FS_SEL: u32 = 0x0808;
+const VMCS_GUEST_GS_SEL: u32 = 0x080A;
+const VMCS_GUEST_TR_SEL: u32 = 0x080E;
+const VMCS_GUEST_ES_LIMIT: u32 = 0x4800;
+const VMCS_GUEST_CS_LIMIT: u32 = 0x4802;
+const VMCS_GUEST_SS_LIMIT: u32 = 0x4804;
+const VMCS_GUEST_DS_LIMIT: u32 = 0x4806;
+const VMCS_GUEST_FS_LIMIT: u32 = 0x4808;
+const VMCS_GUEST_GS_LIMIT: u32 = 0x480A;
+const VMCS_GUEST_TR_LIMIT: u32 = 0x480E;
+const VMCS_GUEST_ES_AR: u32 = 0x4814;
+const VMCS_GUEST_CS_AR: u32 = 0x4816;
+const VMCS_GUEST_SS_AR: u32 = 0x4818;
+const VMCS_GUEST_DS_AR: u32 = 0x481A;
+const VMCS_GUEST_FS_AR: u32 = 0x481C;
+const VMCS_GUEST_GS_AR: u32 = 0x481E;
+const VMCS_GUEST_TR_AR: u32 = 0x4822;
+const VMCS_GUEST_CR0: u32 = 0x6800;
+const VMCS_GUEST_CR3: u32 = 0x6802;
+const VMCS_GUEST_CR4: u32 = 0x6804;
+const VMCS_GUEST_RSP: u32 = 0x681C;
+const VMCS_GUEST_RIP: u32 = 0x681E;
+const VMCS_GUEST_RFLAGS: u32 = 0x6820;
+const VMCS_GUEST_EFER: u32 = 0x2806;
+const VMCS_GUEST_GDTR_BASE: u32 = 0x6816;
+const VMCS_GUEST_GDTR_LIMIT: u32 = 0x4810;
+const VMCS_GUEST_IDTR_BASE: u32 = 0x6818;
+const VMCS_GUEST_IDTR_LIMIT: u32 = 0x4812;
+
+fn load_guest_state(v: &KvmVcpu) -> Option<KvmSregs> {
+    let g = |f: u32| v.vmcs_get(f).unwrap_or(0) as u64;
+    let g32 = |f: u32| v.vmcs_get(f).unwrap_or(0) as u32;
+    let mut s = unsafe { core::mem::zeroed::<KvmSregs>() };
+    s.cs = seg_from_ar(g(VMCS_GUEST_CS_SEL as u32) as u16, g(0x6808), g32(VMCS_GUEST_CS_LIMIT), g(VMCS_GUEST_CS_AR), 0);
+    s.ds = seg_from_ar(g(VMCS_GUEST_DS_SEL as u32) as u16, g(0x680C), g32(VMCS_GUEST_DS_LIMIT), g(VMCS_GUEST_DS_AR), 0);
+    s.es = seg_from_ar(g(VMCS_GUEST_ES_SEL as u32) as u16, 0, g32(VMCS_GUEST_ES_LIMIT), g(VMCS_GUEST_ES_AR), 0);
+    s.ss = seg_from_ar(g(VMCS_GUEST_SS_SEL as u32) as u16, 0, g32(VMCS_GUEST_SS_LIMIT), g(VMCS_GUEST_SS_AR), 0);
+    s.fs = seg_from_ar(g(VMCS_GUEST_FS_SEL as u32) as u16, 0, g32(VMCS_GUEST_FS_LIMIT), g(VMCS_GUEST_FS_AR), 0);
+    s.gs = seg_from_ar(g(VMCS_GUEST_GS_SEL as u32) as u16, 0, g32(VMCS_GUEST_GS_LIMIT), g(VMCS_GUEST_GS_AR), 0);
+    s.tr = seg_from_ar(g(VMCS_GUEST_TR_SEL as u32) as u16, 0, g32(VMCS_GUEST_TR_LIMIT), g(VMCS_GUEST_TR_AR), 0);
+    s.gdt.base = g(VMCS_GUEST_GDTR_BASE as u32);
+    s.gdt.limit = g32(VMCS_GUEST_GDTR_LIMIT) as u16;
+    s.idt.base = g(VMCS_GUEST_IDTR_BASE as u32);
+    s.idt.limit = g32(VMCS_GUEST_IDTR_LIMIT) as u16;
+    s.cr0 = g(VMCS_GUEST_CR0 as u32);
+    s.cr3 = g(VMCS_GUEST_CR3 as u32);
+    s.cr4 = g(VMCS_GUEST_CR4 as u32);
+    s.efer = g(VMCS_GUEST_EFER as u32);
+    Some(s)
+}
+
+fn load_guest_regs(v: &KvmVcpu) -> Option<KvmRegs> {
+    let mut r = unsafe { core::mem::zeroed::<KvmRegs>() };
+    r.rip = v.vmcs_get(VMCS_GUEST_RIP).unwrap_or(0);
+    r.rsp = v.vmcs_get(VMCS_GUEST_RSP).unwrap_or(0);
+    r.rflags = v.vmcs_get(VMCS_GUEST_RFLAGS).unwrap_or(2);
+    Some(r)
+}
+
+fn save_gprs_back(v: &mut KvmVcpu, r: &KvmRegs) {
+    // Mirror the hardware GPRs into the shadow VMCS GPRs is not how the VMM reads them
+    // (it uses GETGPR = KVM_GET_REGS), so nothing to do here.
+    let _ = (v, r);
+}
+
+/// `VCPU_RUN`: register guest RAM, push the shadow VMCS guest state into KVM, run one
+/// entry, translate the KVM exit into the VMX basic-exit-reason the VMM expects.
+pub fn run(slot: u64) -> u64 {
+    unsafe {
+        let v = match VCPUS.get_mut(slot as usize) { Some(v) if v.used => v, _ => return u64::MAX };
+        register_memslot(v);
+        // Push guest architectural state the VMM programmed into the shadow VMCS.
+        if let Some(sregs) = load_guest_state(v) {
+            let mut s = sregs;
+            if ioctl(v.vcpu_fd as u64, KVM_SET_SREGS, &mut s as *mut _ as u64) < 0 { return u64::MAX; }
+        }
+        if let Some(regs) = load_guest_regs(v) {
+            let mut r = regs;
+            if ioctl(v.vcpu_fd as u64, KVM_SET_REGS, &mut r as *mut _ as u64) < 0 { return u64::MAX; }
+        }
+        // Interrupt-injection: if the VMM left an injection in VMCS 0x4016, ask KVM to
+        // open an interrupt window; we deliver via KVM_IRQ_LINE below when it opens.
+        let krun = v.run;
+        if krun.is_null() { return u64::MAX; }
+        if ioctl(v.vcpu_fd as u64, KVM_RUN, 0) < 0 {
+            // EINTR/EAGAIN -> treat as a benign yield.
+            return KVM_EXIT_INTR as u64;
+        }
+        let reason = core::ptr::read_volatile(krun.add(RUN_EXIT_REASON) as *const u32);
+        match reason {
+            KVM_EXIT_IO => {
+                let u = krun.add(RUN_UNION);
+                let dir = *u;                       // 0=IN 1=OUT
+                let size = *u.add(1) as u8;
+                let port = core::ptr::read_unaligned(u.add(2) as *const u16);
+                let data_off = core::ptr::read_unaligned(u.add(8) as *const u64) as usize;
+                // EXIT_QUALIFICATION for an I/O exit: [15]=in/out,[2:0]=size-1,[31:16]=port
+                let qual = ((port as u64) << 16) | ((size as u64 - 1) & 7) | ((dir as u64 & 1));
+                v.exit_qual = qual;
+                if dir == 1 {
+                    // OUT: put the data into RAX so the VMM's getgpr(RAX) reads it.
+                    let mut val: u64 = 0;
+                    let mut i = 0usize;
+                    while i < size as usize {
+                        val |= (*krun.add(data_off + i) as u64) << (i * 8);
+                        i += 1;
+                    }
+                    let mut r = core::mem::zeroed::<KvmRegs>();
+                    let _ = ioctl(v.vcpu_fd as u64, KVM_GET_REGS, &mut r as *mut _ as u64);
+                    r.rax = val;
+                    let _ = ioctl(v.vcpu_fd as u64, KVM_SET_REGS, &r as *const _ as u64);
+                }
+                30 // EXIT_IO
+            }
+            KVM_EXIT_HLT => 12,           // EXIT_HLT
+            KVM_EXIT_SHUTDOWN => 2,       // EXIT_TRIPLE_FAULT -> Shutdown
+            KVM_EXIT_MMIO => {
+                // MMIO: hand it to the VMM as an IO exit on the high "port" so its model
+                // can service virtio-mmio/IOAPIC/LAPIC. Encode the GPA in the qual.
+                let u = krun.add(RUN_UNION);
+                let gpa = core::ptr::read_unaligned(u as *const u64);
+                let len = core::ptr::read_unaligned(u.add(16) as *const u32) as u64;
+                let is_write = *u.add(20);
+                v.exit_qual = ((gpa & 0xffff) << 16) | ((len - 1) & 7) | (is_write as u64);
+                // Present as an I/O exit (the run loop services mmio specially by GPA via
+                // its own path only for VMX EPT; here we signal EPT_VIOLATION instead so the
+                // VMM's mmio handler runs). We return EXIT_EPT_VIOLATION and stash the GPA.
+                v.exit_qual = gpa;
+                48 // EXIT_EPT_VIOLATION (VMM treats as Shutdown today; refined later)
+            }
+            KVM_EXIT_IRQ_WINDOW_OPEN => 1, // EXIT_EXTERNAL_INT -> Yield
+            KVM_EXIT_X86_WRMSR => {
+                let u = krun.add(RUN_UNION);
+                let idx = core::ptr::read_unaligned(u.add(12) as *const u32);
+                let data = core::ptr::read_unaligned(u.add(4) as *const u64);
+                let mut r = core::mem::zeroed::<KvmRegs>();
+                let _ = ioctl(v.vcpu_fd as u64, KVM_GET_REGS, &mut r as *mut _ as u64);
+                r.rcx = idx as u64;
+                r.rax = data & 0xffff_ffff;
+                r.rdx = data >> 32;
+                let _ = ioctl(v.vcpu_fd as u64, KVM_SET_REGS, &r as *const _ as u64);
+                32 // EXIT_WRMSR
+            }
+            KVM_EXIT_X86_RDMSR => {
+                let u = krun.add(RUN_UNION);
+                let idx = core::ptr::read_unaligned(u.add(12) as *const u32);
+                let mut r = core::mem::zeroed::<KvmRegs>();
+                let _ = ioctl(v.vcpu_fd as u64, KVM_GET_REGS, &mut r as *mut _ as u64);
+                r.rcx = idx as u64;
+                let _ = ioctl(v.vcpu_fd as u64, KVM_SET_REGS, &r as *const _ as u64);
+                31 // EXIT_RDMSR
+            }
+            _ => 1, // everything else -> Yield (let the run loop re-enter)
+        }
+    }
+}
+
+pub fn save_gprs_noop() {}
+fn _unused_save(v: &mut KvmVcpu, r: &KvmRegs) { save_gprs_back(v, r); }

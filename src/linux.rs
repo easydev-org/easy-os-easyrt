@@ -469,11 +469,31 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
             let o = match obj_get(a) { Some(o) => o, None => { dbg(6, a, 777); return u64::MAX; } };
             if o.kind != K_REGION && o.kind != K_PAGE { dbg(6, a, o.kind); return u64::MAX; }
             let va = sc6(SYS_MMAP, 0, o.len, PROT_RW, MAP_SHARED, o.a, 0);
-            if va < 0 { u64::MAX } else { va as u64 }
+            if va < 0 { u64::MAX } else {
+                // Remember region VA/len so the KVM VCPU backend can register the guest-RAM
+                // region as a KVM memory slot (guest-phys 0) when a VMM runs a guest.
+                crate::linux_kvm::note_region(va as u64, o.len);
+                va as u64
+            }
         }
         S::REGION_PHYS => obj_get(a).map(|o| o.a).unwrap_or(0),
         S::REGION_PAGES => obj_get(a).map(|o| o.len / 4096).unwrap_or(0),
         S::REGION_FRAME => 0, // no physical addresses in base-linux (no DMA)
+
+        // ---- KVM-backed VCPU mechanism (flattens the easyos VMX/VCPU ABI onto /dev/kvm) ----
+        S::VCPU_CREATE => crate::linux_kvm::create(),
+        S::VCPU_VMWRITE => crate::linux_kvm::vmwrite(a, b as u32, c),
+        S::VCPU_VMREAD => crate::linux_kvm::vmread(a, b as u32),
+        S::VCPU_RUN => crate::linux_kvm::run(a),
+        S::VCPU_EXITINFO => crate::linux_kvm::exitinfo(a, b),
+        S::VCPU_GETGPR => crate::linux_kvm::getgpr(a, b),
+        S::VCPU_SETGPR => crate::linux_kvm::setgpr(a, b, c),
+        S::VCPU_SETESI => crate::linux_kvm::setesi(a, b),
+        S::VCPU_TRAPIO => crate::linux_kvm::trapio(a, b as u16, c != 0),
+        S::VCPU_MSR_PASSTHRU => crate::linux_kvm::msr_passthru(a, b as u32),
+        S::VCPU_SETMSRSHADOW => crate::linux_kvm::setmsrshadow(a, b as u32, c),
+        S::VCPU_CAPMSR => crate::linux_kvm::capmsr(a, b as u32),
+        S::MSR => crate::linux_kvm::msr(a, b as u32, c),
 
         // ---- IPC: one SEQPACKET message per send/recv. The endpoint id passed by
         //      the typed API is `cap_objid` = the kept fd, so use it directly. ----
@@ -1238,6 +1258,11 @@ pub fn host_close(fd: u64) { unsafe { sc1(SYS_CLOSE, fd); } }
 
 #[no_mangle]
 pub extern "C" fn rust_eh_personality() {}
+// With `-C panic=abort` the linux-gnu `core` still references the unwinder entry
+// points; a freestanding `-nostdlib` binary must supply them. Never reached (we abort
+// on panic), so a trap stub is correct.
+#[no_mangle]
+pub extern "C" fn _Unwind_Resume() -> ! { loop {} }
 
 #[no_mangle]
 pub unsafe extern "C" fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {

@@ -167,6 +167,8 @@ macro_rules! easy_entry {
 /// else (the microkernel target) uses the `int 0x80` bodies above.
 #[cfg(target_os = "linux")]
 pub mod linux;
+#[cfg(target_os = "linux")]
+pub mod linux_kvm;
 
 /// Panic handler for no_std user programs: log and exit non-zero (a faulting
 /// server must not take the system down; the kernel kills only this task).
