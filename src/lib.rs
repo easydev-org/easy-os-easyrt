@@ -88,6 +88,9 @@ pub mod sys {
     pub const VCPU_TRAPIO: u64 = 114;
     pub const VCPU_MSR_PASSTHRU: u64 = 118;
     pub const VCPU_SETMSRSHADOW: u64 = 119;
+    pub const CALL_TIMEOUT: u64 = 120; // (send_ep, reply_ep, word, ticks) -> reply|u64::MAX
+    pub const CALL_STATUS: u64 = 121;  // why the last Call returned: 0 ok, 1 peer-died, 2 timeout
+    pub const TASK_ALIVE: u64 = 122;   // is task rdi alive? -> 1/0 (session liveness)
     pub const TICKS_RUN: u64 = 94;
     pub const MAP_FRAME: u64 = 92;
 
@@ -285,6 +288,49 @@ pub fn sendv_caps(ep: u64, words: &[u64], cap_slots: &[usize]) {
 /// Atomic Call: send `word` on `send_ep`, receive the reply on `reply_ep`.
 pub fn call(send_ep: u64, reply_ep: u64, word: u64) -> u64 {
     unsafe { sys::raw3(sys::CALL, send_ep, reply_ep, word) }
+}
+
+/// Call status codes returned by `call_status()` — synced with the kernel's
+/// CALL_STATUS_* constants.
+pub const CALL_OK: u32 = 0;
+pub const CALL_PEER_DIED: u32 = 1;
+pub const CALL_TIMEOUT: u32 = 2;
+
+/// A checked Call result: `Ok(word)` on a real reply, or `Err(status)` when the
+/// server died / the deadline elapsed (the kernel then returned u64::MAX).
+pub type CallResult = Result<u64, u32>;
+
+/// Call that fails cleanly instead of blocking forever: returns the reply word, or
+/// `u64::MAX` if the peer died or `timeout_ticks` elapsed. Pair with
+/// `call_status()` to distinguish "the server returned 0xFFFF..." from an error.
+pub fn call_timeout(send_ep: u64, reply_ep: u64, word: u64, timeout_ticks: u64) -> u64 {
+    unsafe { sys::raw4(sys::CALL_TIMEOUT, send_ep, reply_ep, word, timeout_ticks) }
+}
+
+/// Why the last Call returned: `CALL_OK` (real reply), `CALL_PEER_DIED`, or
+/// `CALL_TIMEOUT`. Zero-cost; reads the TCB's stamped status.
+pub fn call_status() -> u32 {
+    (unsafe { sys::raw3(sys::CALL_STATUS, 0, 0, 0) }) as u32
+}
+
+/// Checked Call: `Err(CALL_PEER_DIED | CALL_TIMEOUT)` on a synthesized failure,
+/// `Ok(word)` when the server really replied. THE recommended client entrypoint —
+/// it makes "the service crashed / hung" a normal, recoverable error rather than a
+/// permanent block (the liveness guarantee the SDK now provides).
+pub fn call_checked(send_ep: u64, reply_ep: u64, word: u64, timeout_ticks: u64) -> CallResult {
+    let w = call_timeout(send_ep, reply_ep, word, timeout_ticks);
+    let st = call_status();
+    if st == CALL_OK {
+        Ok(w)
+    } else {
+        Err(st)
+    }
+}
+
+/// Is task `tid` still alive? A server uses this to reap a per-client session whose
+/// client crashed without sending CLOSE (no leaked session slots).
+pub fn task_alive(tid: usize) -> bool {
+    (unsafe { sys::raw3(sys::TASK_ALIVE, tid as u64, 0, 0) }) == 1
 }
 
 /// seL4-style Call carrying ONE input capability + the op word, returns the reply
@@ -1716,9 +1762,13 @@ pub struct SessionSlot {
     pub id: u64,
     pub state: u64,
     pub live: bool,
+    /// The opening client's task id, so the server can reap this session when the
+    /// client dies WITHOUT sending CLOSE (crashed clients must not leak slots).
+    /// 0 = unknown (kernel-granted/open-by-hand session).
+    pub client: u64,
 }
 impl SessionSlot {
-    pub const EMPTY: SessionSlot = SessionSlot { ep: 0, id: 0, state: 0, live: false };
+    pub const EMPTY: SessionSlot = SessionSlot { ep: 0, id: 0, state: 0, live: false, client: 0 };
 }
 
 /// Client side: open a session against a service whose OPEN endpoint is
@@ -1735,10 +1785,10 @@ impl ClientSession {
     /// Open a session. `open_ep` = service OPEN endpoint (SEND cap); `reply_ep` =
     /// the client's OWN reply endpoint object id (must hold RECV on it).
     pub fn open(open_ep: u64, reply_ep: u64) -> Option<ClientSession> {
-        // Send the OPEN call carrying our reply-endpoint cap; the server replies
-        // the session id word AND a cap to our new session endpoint on reply_ep.
+        // Send the OPEN call carrying our reply-endpoint cap; the arg word carries
+        // our tid so the server can reap the session if we die without CLOSE.
         let reply_slot = find_cap_of_obj(reply_ep)?;
-        send_cap(open_ep, pack(OP_OPEN_SESSION, 0), reply_slot);
+        send_cap(open_ep, pack(OP_OPEN_SESSION, self_tid() as u32), reply_slot);
         let id = recv(reply_ep);
         let sess_slot = last_cap_slot();
         if id == 0 || id == u64::MAX || sess_slot < 0 {
@@ -1802,6 +1852,9 @@ impl SessionTable {
     /// endpoint (the cap delivered with the OPEN), and record the session.
     /// Returns the accepted session id, or None if nobody is opening.
     pub fn accept(&mut self) -> Option<u64> {
+        // Reap crashed clients first, so a dead client never permanently consumes
+        // a session slot (and MAX_SESSIONS can't fill with zombies).
+        self.reap_dead();
         let mut w = [0u64; 1];
         let n = recvv_nb(self.open_ep, &mut w);
         if n == 0 {
@@ -1811,11 +1864,13 @@ impl SessionTable {
         if op != OP_OPEN_SESSION {
             return None;
         }
-        // The OPEN carried the client's reply-endpoint cap (last_cap_slot).
+        // The OPEN carried the client's reply-endpoint cap (last_cap_slot) and the
+        // client's tid in the arg word (so we can reap it if it dies without CLOSE).
         let client_reply_slot = last_cap_slot();
         if client_reply_slot < 0 {
             return None;
         }
+        let client_tid = unpack_arg(w[0]) as u64;
         let client_reply_ep = cap_objid(client_reply_slot as usize)?;
         // Mint this client's private endpoint (SEND so the client can send to it,
         // RECV so we can receive, GRANT so we may hand it out).
@@ -1829,10 +1884,27 @@ impl SessionTable {
         let i = idx?;
         let id = self.next_id;
         self.next_id += 1;
-        self.sessions[i] = SessionSlot { ep, id, state: 0, live: true };
+        self.sessions[i] = SessionSlot { ep, id, state: 0, live: true, client: client_tid };
         // Hand the session id + the new endpoint cap to the client on ITS reply ep.
         send_cap(client_reply_ep, id, sess_slot);
         Some(id)
+    }
+
+    /// Reap sessions whose client task has died. A client that crashes (rather than
+    /// sending CLOSE) would otherwise leak its slot forever; the server calls this
+    /// periodically (each accept pass / poll) so `MAX_SESSIONS` never fills with
+    /// dead clients. Returns how many sessions were reaped.
+    pub fn reap_dead(&mut self) -> usize {
+        let mut n = 0;
+        for i in 0..MAX_SESSIONS {
+            let s = &self.sessions[i];
+            if s.live && s.client != 0 && !task_alive(s.client as usize) {
+                self.sessions[i].live = false;
+                self.sessions[i].client = 0;
+                n += 1;
+            }
+        }
+        n
     }
 
     /// Non-blocking poll: if any live session has a pending request, run
