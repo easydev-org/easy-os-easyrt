@@ -65,6 +65,9 @@ const KVM_GET_SREGS: u64            = ioc(2, 0x83, 312);  // _IOR (13*? -> see s
 const KVM_SET_SREGS: u64            = ioc(1, 0x84, 312);  // _IOW
 const KVM_RUN: u64                  = ioc(0, 0x80, 0);
 const KVM_IRQ_LINE: u64             = ioc(1, 0x61, 8);    // _IOW (u32 irq + u32 level)
+const KVM_SET_MSRS: u64             = ioc(1, 0x89, 0);    // _IOW (variable)
+const KVM_GET_XCRS: u64             = ioc(2, 0xa6, 0);    // _IOR (variable)
+const KVM_SET_XCRS: u64             = ioc(1, 0xa7, 0);    // _IOW (variable)
 
 // KVM_EXIT_* reason codes
 const KVM_EXIT_IO: u32 = 2;
@@ -495,6 +498,33 @@ const VMCS_GUEST_IDTR_LIMIT: u32 = 0x4812;
 // Override only the sregs fields the VMM programmed into the shadow VMCS. Fields the
 // VMM did not set keep KVM's valid defaults (TR/LDT/APIC base, etc.). A segment is
 // applied only if its selector/AR was written, so an unset one keeps KVM's default.
+// Enable XCR0 = x87|SSE|AVX (0x7): a vCPU whose XSAVE/XCR0 is unset can fault the guest's early
+// FPU/AVX init. Mirrors the working ehyp-kvm path (KVM_SET_XCRS with XCR0=0x7).
+fn set_xcr0(vcpu_fd: u64) {
+    // struct kvm_xcrs { __u32 nr_xcrs; __u32 flags; struct kvm_xcr { __u32 xcr; __u32 reserved; __u64 value; } xcrs[16]; }
+    #[repr(C)] struct KvmXcr { xcr: u32, reserved: u32, value: u64 }
+    #[repr(C)] struct KvmXcrs { nr_xcrs: u32, flags: u32, xcrs: [KvmXcr; 16] }
+    let mut x = unsafe { core::mem::zeroed::<KvmXcrs>() };
+    x.nr_xcrs = 1;
+    if unsafe { ioctl(vcpu_fd, KVM_GET_XCRS, &mut x as *mut _ as u64) } < 0 { return; }
+    // set XCR0 (xcr==0) to 0x7
+    let mut i = 0; while i < (x.nr_xcrs as usize).min(16) {
+        if x.xcrs[i].xcr == 0 { x.xcrs[i].value = 0x7; }
+        i += 1;
+    }
+    let _ = unsafe { ioctl(vcpu_fd, KVM_SET_XCRS, &x as *const _ as u64) };
+}
+
+// Write one MSR into KVM for real (not the VMM's shadow). Used for guest architectural MSRs
+// (EFER, FS/GS base, syscall MSRs) that MUST take effect in KVM, not just the VMCS shadow.
+fn kvm_set_msr(vcpu_fd: u64, idx: u32, data: u64) -> bool {
+    // struct kvm_msrs { __u32 nmsrs; __u32 pad; struct kvm_msr_entry { __u32 index; __u32 reserved; __u64 data; } entries[]; }
+    #[repr(C)] struct MsrEntry { index: u32, reserved: u32, data: u64 }
+    #[repr(C)] struct KvmMsrs { nmsrs: u32, pad: u32, entries: [MsrEntry; 1] }
+    let mut m = KvmMsrs { nmsrs: 1, pad: 0, entries: [MsrEntry { index: idx, reserved: 0, data }] };
+    unsafe { ioctl(vcpu_fd, KVM_SET_MSRS, &mut m as *mut _ as u64) >= 0 }
+}
+
 fn has_lme(v: &KvmVcpu) -> bool {
     v.vmcs_get(0x2806).map_or(false, |e| (e & (1u64 << 8)) != 0)
 }
@@ -635,6 +665,7 @@ pub fn run(slot: u64) -> u64 {
             let mut s = unsafe { core::mem::zeroed::<KvmSregs>() };
             if ioctl(v.vcpu_fd as u64, KVM_GET_SREGS, &mut s as *mut _ as u64) < 0 { return u64::MAX; }
             apply_shadow_sregs(v, &mut s);
+            set_xcr0(v.vcpu_fd as u64);
             // Enter exactly like the proven ehyp-kvm setup_long_mode: identity page tables at
             // 0x9000 (Firecracker layout) and CR3=0x9000, so the bzImage decompressor/startup_64
             // sees the same initial paging the working kvm path provides.
@@ -713,6 +744,15 @@ pub fn run(slot: u64) -> u64 {
                 let u = krun.add(RUN_UNION);
                 let idx = core::ptr::read_unaligned(u.add(12) as *const u32);
                 let data = core::ptr::read_unaligned(u.add(4) as *const u64);
+                // Architectural MSRs the guest expects to take effect immediately: write them into
+                // KVM for real (the VMM's vmwrite only updates the shadow VMCS, which KVM ignores).
+                // EFER(0xc0000080), FS_BASE(0xc0000100), GS_BASE(0xc0000101),
+                // KERNEL_GS_BASE(0xc0000102), STAR(0xc0000081)/LSTAR(..82)/CSTAR(..83)/FMASK(..84),
+                // SYSENTER_*(0x174/175/176), APIC_BASE(0x1b), and the TSC-family are all handled here.
+                if kvm_set_msr(v.vcpu_fd as u64, idx, data) {
+                    // KVM accepted it for real; the guest can continue past the wrmsr.
+                    return 1; // Yield -> VMM Continue -> re-run (RIP already past wrmsr in KVM)
+                }
                 let mut r = core::mem::zeroed::<KvmRegs>();
                 let _ = ioctl(v.vcpu_fd as u64, KVM_GET_REGS, &mut r as *mut _ as u64);
                 r.rcx = idx as u64;
