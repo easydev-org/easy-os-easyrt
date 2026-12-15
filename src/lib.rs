@@ -1083,17 +1083,15 @@ where
     F: FnMut(&mut SessionSlot, u32, u32, Option<SharedBuffer>) -> Option<u64>,
 {
     let mut table = SessionTable::new(open_ep);
+    // A service is PERSISTENT: it stays alive accepting OPENs and serving sessions
+    // for its whole lifetime (it does not exit just because no client has opened yet
+    // — that would race clients that open a moment later).
     loop {
         // Accept any pending OPENs (clients joining).
         while table.accept().is_some() {}
         // Serve one pending request if any.
-        let served = table.poll_buf(&mut handler);
-        if served.is_none() {
-            // Nothing pending this pass: if no live sessions remain, we're done.
-            if table.live_count() == 0 {
-                exit(0);
-            }
-            // Yield/block briefly so other tasks run (and OPENs can arrive).
+        if table.poll_buf(&mut handler).is_none() {
+            // Nothing pending this pass: yield so other tasks run (OPENs can arrive).
             sleep(1);
         }
     }
