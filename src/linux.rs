@@ -26,44 +26,46 @@
 
 use core::arch::asm;
 
-// ---- x86_64 Linux syscall numbers (the only ABI we speak) -------------------
-const SYS_READ: u64 = 0;
-const SYS_WRITE: u64 = 1;
-const SYS_OPENAT: u64 = 257;   // A6: open a host file (read/write backend)
-const SYS_PREAD64: u64 = 17;   // A6: positioned read (no shared file offset)
-const SYS_PWRITE64: u64 = 18;  // A6: positioned write
-const SYS_FSTAT: u64 = 5;      // A6: file size for a block-device geometry
-const SYS_CLOSE: u64 = 3;
-const SYS_MMAP: u64 = 9;
-const SYS_MUNMAP: u64 = 11;
-const SYS_SCHED_YIELD: u64 = 24;
-const SYS_NANOSLEEP: u64 = 35;
-const SYS_GETTID: u64 = 186;
-const SYS_SOCKETPAIR: u64 = 53;
-const SYS_EXIT_GROUP: u64 = 231;
-const SYS_FTRUNCATE: u64 = 77;
-const SYS_CLOCK_GETTIME: u64 = 228;
-const SYS_EVENTFD2: u64 = 290;
-const SYS_MEMFD_CREATE: u64 = 319;
-const SYS_FORK: u64 = 57;      // A2: spawn a child process (shares the fd table)
-const SYS_WAIT4: u64 = 61;     // A2: wait for a child, get its exit status
-const SYS_KILL: u64 = 62;      // A7: liveness probe (kill(pid,0)) for task_alive
-const SYS_DUP2: u64 = 33;      // A2: pin an inherited fd to a fixed number across exec
-const SYS_EXECVEAT: u64 = 322; // A3: execute a memfd-resident ELF image (spawn)
-const SYS_AT_EMPTY_PATH: u64 = 0x1000;
-const SYS_SENDMSG: u64 = 46;   // A5: send an fd to a held child (SCM_RIGHTS)
-const SYS_RECVMSG: u64 = 47;   // A5: receive an fd from the parent
-const SYS_POLL: u64 = 7;       // A5: block a held child until the parent releases it
-const SYS_LSEEK: u64 = 8;
-// A7: host TCP sockets (netstack-over-host-sockets backend)
-const SYS_SOCKET: u64 = 41;    // socket(domain, type, protocol)
-const SYS_CONNECT: u64 = 42;   // connect(fd, sockaddr*, len)
-const SYS_BIND: u64 = 49;
-const SYS_LISTEN: u64 = 50;
-const SYS_ACCEPT: u64 = 43;
-const SYS_SENDTO: u64 = 44;    // send(fd, buf, len, flags)
-const SYS_RECVFROM: u64 = 45;  // recv(fd, buf, len, flags)
-
+// ---- Linux syscall numbers, per architecture (SYS_* names kept for all callers)
+// x86_64 and arm64 (asm-generic) use DIFFERENT numbers for the same calls.
+#[cfg(target_arch = "x86_64")]
+mod sysnr {
+    pub const SYS_READ: u64 = 0; pub const SYS_WRITE: u64 = 1; pub const SYS_OPENAT: u64 = 257;
+    pub const SYS_PREAD64: u64 = 17; pub const SYS_PWRITE64: u64 = 18; pub const SYS_FSTAT: u64 = 5;
+    pub const SYS_CLOSE: u64 = 3; pub const SYS_MMAP: u64 = 9; pub const SYS_MUNMAP: u64 = 11;
+    pub const SYS_SCHED_YIELD: u64 = 24; pub const SYS_NANOSLEEP: u64 = 35;
+    pub const SYS_GETTID: u64 = 186; pub const SYS_SOCKETPAIR: u64 = 53; pub const SYS_EXIT_GROUP: u64 = 231;
+    pub const SYS_FTRUNCATE: u64 = 77; pub const SYS_EVENTFD2: u64 = 290; pub const SYS_FORK: u64 = 57;
+    pub const SYS_WAIT4: u64 = 61; pub const SYS_KILL: u64 = 62; pub const SYS_DUP2: u64 = 33;
+    pub const SYS_EXECVEAT: u64 = 322; pub const SYS_SENDMSG: u64 = 46; pub const SYS_RECVMSG: u64 = 47;
+    pub const SYS_POLL: u64 = 7; pub const SYS_LSEEK: u64 = 8; pub const SYS_SOCKET: u64 = 41;
+    pub const SYS_CONNECT: u64 = 42; pub const SYS_BIND: u64 = 49; pub const SYS_LISTEN: u64 = 50;
+    pub const SYS_ACCEPT: u64 = 43; pub const SYS_SENDTO: u64 = 44; pub const SYS_RECVFROM: u64 = 45;
+    pub const SYS_GETPID: u64 = 39;
+    pub const SYS_MEMFD_CREATE: u64 = 319;
+    pub const SYS_CLOCK_GETTIME: u64 = 228;
+    pub const SYS_AT_EMPTY_PATH: u64 = 0x1000;
+}
+#[cfg(target_arch = "aarch64")]
+mod sysnr {
+    // asm-generic (arm64)
+    pub const SYS_READ: u64 = 63; pub const SYS_WRITE: u64 = 64; pub const SYS_OPENAT: u64 = 56;
+    pub const SYS_PREAD64: u64 = 67; pub const SYS_PWRITE64: u64 = 68; pub const SYS_FSTAT: u64 = 80;
+    pub const SYS_CLOSE: u64 = 57; pub const SYS_MMAP: u64 = 222; pub const SYS_MUNMAP: u64 = 215;
+    pub const SYS_SCHED_YIELD: u64 = 124; pub const SYS_NANOSLEEP: u64 = 101;
+    pub const SYS_GETTID: u64 = 178; pub const SYS_SOCKETPAIR: u64 = 199; pub const SYS_EXIT_GROUP: u64 = 94;
+    pub const SYS_FTRUNCATE: u64 = 46; pub const SYS_EVENTFD2: u64 = 19; pub const SYS_FORK: u64 = 220;
+    pub const SYS_WAIT4: u64 = 260; pub const SYS_KILL: u64 = 129; pub const SYS_DUP2: u64 = 24;
+    pub const SYS_EXECVEAT: u64 = 281; pub const SYS_SENDMSG: u64 = 211; pub const SYS_RECVMSG: u64 = 212;
+    pub const SYS_POLL: u64 = 73; pub const SYS_LSEEK: u64 = 62; pub const SYS_SOCKET: u64 = 198;
+    pub const SYS_CONNECT: u64 = 203; pub const SYS_BIND: u64 = 200; pub const SYS_LISTEN: u64 = 201;
+    pub const SYS_ACCEPT: u64 = 202; pub const SYS_SENDTO: u64 = 206; pub const SYS_RECVFROM: u64 = 207;
+    pub const SYS_GETPID: u64 = 172;
+    pub const SYS_MEMFD_CREATE: u64 = 279;
+    pub const SYS_CLOCK_GETTIME: u64 = 113;
+    pub const SYS_AT_EMPTY_PATH: u64 = 0x1000;
+}
+use sysnr::*;
 const AF_UNIX: u64 = 1;
 const SOCK_SEQPACKET: u64 = 5;
 const PROT_RW: u64 = 3;
@@ -79,16 +81,31 @@ pub const MSG_WORDS: usize = 8;
 /// unsafe primitive of the Linux backend, mirroring `int 0x80` on the kernel side.
 #[inline]
 unsafe fn sc6(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i64 {
-    let r: i64;
-    asm!(
-        "syscall",
-        inlateout("rax") n => r,
-        in("rdi") a, in("rsi") b, in("rdx") c,
-        in("r10") d, in("r8") e, in("r9") f,
-        lateout("rcx") _, lateout("r11") _,
-        options(nostack),
-    );
-    r
+    #[cfg(target_arch = "x86_64")]
+    {
+        let r: i64;
+        asm!(
+            "syscall",
+            inlateout("rax") n => r,
+            in("rdi") a, in("rsi") b, in("rdx") c,
+            in("r10") d, in("r8") e, in("r9") f,
+            lateout("rcx") _, lateout("r11") _,
+            options(nostack),
+        );
+        r
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut x0 = a;
+        asm!(
+            "svc #0",
+            inout("x0") x0,
+            in("x1") b, in("x2") c, in("x3") d, in("x4") e, in("x5") f,
+            in("x8") n,
+            options(nostack),
+        );
+        x0 as i64
+    }
 }
 #[inline]
 unsafe fn sc3(n: u64, a: u64, b: u64, c: u64) -> i64 { sc6(n, a, b, c, 0, 0, 0) }
