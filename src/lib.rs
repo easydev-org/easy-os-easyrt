@@ -1072,6 +1072,29 @@ where
     serve_server(req_ep, reply_ep, FnServer { narrow, wide: capn })
 }
 
+// ---- Name service (Fuchsia NameLookup / Genode label routing analogue) ------
+//
+// A registry component (see the `nameserver` service) maps a NAME (a byte string)
+// to a capability it can mint on demand. Providers REGISTER a name pointing at an
+// endpoint they own; clients RESOLVE a name to get a capability to it. This is the
+// generic "service discovery" layer that replaces handing every service its peers'
+// endpoints statically in the manifest: a component can ask for a service by name.
+//
+// Wire (all through the fixed-endpoint Server transport, one word op + buffer):
+//   REGISTER: op=NS_REGISTER, dataspace = [name NUL]; server records the name ->
+//             the caller's reply-endpoint capability delivered with the request.
+//   RESOLVE : op=NS_RESOLVE,  dataspace = [name NUL]; the server sends the
+//             registered endpoint capability back on the client's OPEN reply ep.
+// This needs the registry to hold GRANT on deposited caps and the client to pass a
+// private reply endpoint (same handshake as Session open).
+pub mod name {
+    pub const NS_REGISTER: u32 = 0x7100; // dataspace=name -> reply 1/0
+    pub const NS_RESOLVE: u32  = 0x7101; // dataspace=name -> reply 1, cap on reply ep
+    pub const NS_UNREGISTER: u32 = 0x7102;
+    /// Max service-name length (bytes, NUL-terminated in the dataspace).
+    pub const NAME_MAX: usize = 64;
+}
+
 // ---- Unified Server abstraction ---------------------------------------------
 //
 // One trait, one handler shape, one runtime — replacing the fragmented
