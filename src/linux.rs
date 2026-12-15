@@ -1312,6 +1312,7 @@ pub unsafe extern "C" fn bcmp(a: *const u8, b: *const u8, n: usize) -> i32 { mem
 #[macro_export]
 macro_rules! easy_entry {
     ($real:ident) => {
+        #[cfg(target_arch = "x86_64")]
         core::arch::global_asm!(
             ".global _start",
             "_start:",
@@ -1319,6 +1320,17 @@ macro_rules! easy_entry {
             "and rsp, -16",
             "call __easy_program_main",
             "ud2",
+        );
+        #[cfg(target_arch = "aarch64")]
+        core::arch::global_asm!(
+            ".global _start",
+            "_start:",
+            "mov x29, xzr",
+            "mov x9, sp",
+            "and x9, x9, #-16",
+            "mov sp, x9",
+            "bl __easy_program_main",
+            "brk #0",
         );
         #[export_name = "__easy_program_main"]
         pub extern "C" fn __easy_program_main_shim() -> ! {
