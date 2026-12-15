@@ -183,5 +183,23 @@ enforced caps, no remote address-space map. Documented, not hidden.
   commits a surface, the compositor composites it (0xa001) and signals the display,
   hostfb presents it (0xb802) → `BASE_LINUX_DESKTOP_PASS`.
 
-* **Next**: sqfs (read-only squashfs server over the host-file block driver); then a
-  single product manifest that boots fs + net + desktop together under the real init.
+* **A9 (sqfs)** `base_linux_sqfs.sh` (in easy-os-servers) — the **REAL sqfs_rs
+  (read-only squashfs v4 server) runs natively** over the host-file block driver,
+  booted by the REAL init from /etc/manifest. init spawns hostblk + sqfs (provides
+  blk-rep + fs-open, wants blk-req; ifaces blk-data-rw) + a client (wants fs-open);
+  mksquashfs builds an image; the client opens the fs session and reads /hello.txt
+  byte-for-byte → `BASE_LINUX_SQFS_PASS` (sqfs PARSED `0x7002`, client read `0xb10f`).
+  sqfs's gzip decompressor (miniz_oxide) is built for linux-gnu and linked with -L.
+
+## Where this leaves "easyos on Linux"
+
+Every core product server now runs natively, booted by the real init from
+/etc/manifest, with CI-verified tests: **fs** (minixfs write+readback, sqfs read),
+**net** (netstack over host TCP sockets), **desktop** (real Wayland compositor +
+client, host-framebuffer display sink). All over Linux primitives — no VM, no
+virtio, no kernel of ours in the data path.
+
+* **Next**: a single product `/etc/manifest` that boots fs + net + desktop together
+  as one resident system (they are proven individually; composing one manifest is
+  the remaining integration step); and a real DRM/evdev display/input backend in
+  place of the host-file sink.
