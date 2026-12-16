@@ -990,7 +990,7 @@ extern "C" fn tk_msi_entry(_arg: u64) -> ! {
         // right after can be dropped before the IOAPIC relays it. Toggle off then on each ms so a
         // pending edge isn't lost either: assert high, and let it stay asserted (idempotent).
         let mut msi = [0u32; 8];
-        msi[0] = 0xFEE0_0000; msi[1] = 0; msi[2] = 0xC0; // addr, hi, data=vec 0xC0
+        msi[0] = 0xFEE0_0000; msi[1] = 0; msi[2] = 0xC0; // guest LAPIC timer vector
         let fd = unsafe { TK_VMFD };
         unsafe { let _ = ioctl(fd as u64, KVM_SIGNAL_MSI, msi.as_mut_ptr() as u64); }
     }
