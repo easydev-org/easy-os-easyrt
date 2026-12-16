@@ -1342,6 +1342,21 @@ pub struct SharedBuffer {
     cap_slot: usize,
     base: *mut u8,
     len: usize,
+    /// True when this buffer CREATED (owns) its region object; on drop it is
+    /// destroyed so a long-lived client that allocates a buffer per call (e.g. the
+    /// concurrent fs workers) does not leak a kernel region + VA slot every call.
+    /// `from_cap` buffers borrow a peer-owned region and must NOT be destroyed.
+    owned: bool,
+}
+
+impl Drop for SharedBuffer {
+    fn drop(&mut self) {
+        if self.owned {
+            if let Some(id) = cap_objid(self.cap_slot) {
+                obj_destroy(id);
+            }
+        }
+    }
 }
 
 impl SharedBuffer {
@@ -1360,14 +1375,14 @@ impl SharedBuffer {
             .or_else(|| untyped_create(pages)
                 .and_then(|u| region_create_from_untyped(u, 0, pages)))?;
         let base = region_map(r)? as *mut u8;
-        Some(SharedBuffer { cap_slot: r, base, len: bytes })
+        Some(SharedBuffer { cap_slot: r, base, len: bytes, owned: true })
     }
 
     /// Map an existing SharedRegion capability (delivered with an RPC by the peer)
     /// read/write as a buffer of `len` usable bytes.
     pub fn from_cap(cap_slot: usize, len: usize) -> Option<SharedBuffer> {
         let base = region_map(cap_slot)? as *mut u8;
-        Some(SharedBuffer { cap_slot, base, len })
+        Some(SharedBuffer { cap_slot, base, len, owned: false })
     }
 
     #[inline]
