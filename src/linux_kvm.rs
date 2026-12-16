@@ -1055,6 +1055,18 @@ pub fn start_ticker(slot: u64) {
         // regardless of APICBASE mode. Then pre-register the GSI2 irqfd.
         let _ = force_ioapic_rte(slot, 0, 0xC0);
         let _ = ensure_irqfd(slot, 0);
+        // Also arm a 1ms SIGALRM: while the guest is parked in HLT inside KVM_RUN, the run loop never
+        // runs, so it can't service virtio/uart/timer -- the flat equivalent of ehyp's preemption-timer
+        // exits. The signal makes KVM_RUN return EINTR (0xFFFE) so the run loop services devices, then
+        // re-enters. Established after boot (this is called at n>4500) so it won't disturb boot.
+        #[repr(C)] struct KSigaction { handler: u64, flags: u64, restorer: u64, mask: u64 }
+        let act = KSigaction { handler: easyrt_sigalrm_tick as usize as u64, flags: 0x0400_0000,
+            restorer: easyrt_sig_restorer as usize as u64, mask: 0 };
+        let _ = sys6(SYS_RT_SIGACTION, SIGALRM, &act as *const _ as u64, 0, 8, 0, 0);
+        #[repr(C)] struct Timeval { sec: i64, usec: i64 }
+        #[repr(C)] struct Itimerval { interval: Timeval, value: Timeval }
+        let it = Itimerval { interval: Timeval{sec:0,usec:1000}, value: Timeval{sec:0,usec:1000} };
+        let _ = sys6(SYS_SETITIMER, ITIMER_REAL, &it as *const _ as u64, 0, 0, 0, 0);
         // Same-process thread (raw clone) pulsing GSI2 via its irqfd every ~1ms while the main thread
         // stays in KVM_RUN. Same-process so the VM ioctl/irqfd is valid; a separate thread avoids
         // corrupting KVM_RUN state (SIGALRM does).
@@ -1142,7 +1154,7 @@ pub fn run(slot: u64) -> u64 {
                 let gsi = unsafe { TIMER_TICK_GSI };
                 let _ = irq_line(slot, gsi, 1);
             }
-            return KVM_EXIT_INTR as u64;
+            return 0xFFFEu64; // distinct EINTR/idle-wake code (main.rs handles it, NOT as CPUID)
         }
         let reason = core::ptr::read_volatile(krun.add(RUN_EXIT_REASON) as *const u32);
         match reason {
