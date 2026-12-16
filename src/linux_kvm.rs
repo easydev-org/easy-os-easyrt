@@ -802,11 +802,9 @@ pub fn run(slot: u64) -> u64 {
         // open an interrupt window; we deliver via KVM_IRQ_LINE below when it opens.
         let krun = v.run;
         if krun.is_null() { return u64::MAX; }
-        { static mut HB: u64 = 0; unsafe { HB += 1; if HB % 1000 == 0 { kdbg(0xFD, HB, 0x0B); } } } // before
         if ioctl(v.vcpu_fd as u64, KVM_RUN, 0) < 0 {
             return KVM_EXIT_INTR as u64;
         }
-        { static mut HA: u64 = 0; unsafe { HA += 1; if HA % 1000 == 0 { kdbg(0xFD, HA, 0xA7); } } } // after
         let reason = core::ptr::read_volatile(krun.add(RUN_EXIT_REASON) as *const u32);
         match reason {
             KVM_EXIT_IO => {
