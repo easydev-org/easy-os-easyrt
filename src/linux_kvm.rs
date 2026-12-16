@@ -980,10 +980,12 @@ extern "C" fn tk_msi_entry(_arg: u64) -> ! {
         let fd = unsafe { TK_VMFD };
         // KVM_IRQ_LINE(vm_fd, {irq=GSI0, level=1}) then level=0: raises the in-kernel IOAPIC RTE0 pin,
         // which we forced to vector 0xC0 -> delivered to the LAPIC regardless of APICBASE mode.
+        // Level-triggered: assert GSI0 high and LEAVE it high (guest EOIs by acking); a 1->0 pulse
+        // right after can be dropped before the IOAPIC relays it. Toggle off then on each ms so a
+        // pending edge isn't lost either: assert high, and let it stay asserted (idempotent).
         let mut hl = [0u32, 1u32]; // irq 0, level 1
         let r1 = unsafe { ioctl(fd as u64, KVM_IRQ_LINE, hl.as_mut_ptr() as u64) };
-        let mut hl0 = [0u32, 0u32];
-        let r0 = unsafe { ioctl(fd as u64, KVM_IRQ_LINE, hl0.as_mut_ptr() as u64) };
+        let r0 = 0i64;
     }
 }
 pub fn start_ticker(slot: u64) {
