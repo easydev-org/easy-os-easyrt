@@ -56,11 +56,13 @@ pub mod sys {
     pub const CAP_COPY: u64 = 75;
     pub const CAP_COPY_NAMED: u64 = 127;
     pub const CAP_FIND_NAME: u64 = 128;
-    // Linux-syscall delegation (issue #4, option A).
-    pub const SET_LINUX_SUP: u64 = 129;  // (tid, notif_slot) -> 1/0
+    // Unix-syscall delegation (issue #4, option A).
+    pub const SET_UNIX_SUP: u64 = 129;  // (tid, notif_slot) -> 1/0
     pub const SUP_GETREGS: u64 = 130;    // (tid, gpr_idx) -> value
     pub const SUP_SETREGS: u64 = 131;    // (tid, gpr_idx, value) -> 1/0
     pub const SUP_SET_RET: u64 = 132;    // (tid, value) -> 1/0
+    pub const SUP_READMEM: u64 = 133;    // (tid, guest_va, buf, len) -> bytes / u64::MAX
+    pub const SUP_WRITEMEM: u64 = 134;   // (tid, guest_va, buf, len) -> bytes / u64::MAX
     pub const TASK_CREATE: u64 = 80;
     pub const SET_SUPERVISOR: u64 = 81;
     pub const FAULT_INFO: u64 = 82;
@@ -647,20 +649,20 @@ pub fn start_task(tid: usize) -> bool {
     (unsafe { sys::raw3(sys::TASK_START, tid as u64, 0, 0) }) == 1
 }
 
-// ---- Linux-syscall delegation (issue #4, option A) -------------------------
-// A supervisor marks a guest, then services the guest's Linux `int 0x80`/`syscall`
+// ---- Unix-syscall delegation (issue #4, option A) -------------------------
+// A supervisor marks a guest, then services the guest's Unix `int 0x80`/`syscall`
 // by translating (nr, args) and writing back the result. The guest is parked in
 // ST_LINUX_SYSCALL on each syscall; wait on the supervisor notification, read the
 // guest's GPRs, translate, then sup_set_ret to resume. GPR indices are arch-defined
-// (see kernel arch::LINUX_* and `linux_reg` below).
+// (see kernel arch::LINUX_* and `unix_reg` below).
 
-/// Mark `tid` as a delegated Linux guest supervised by the caller, delivering a
+/// Mark `tid` as a delegated Unix guest supervised by the caller, delivering a
 /// notification on the caller's `notif_slot` for each guest syscall.
-pub fn set_linux_sup(tid: usize, notif_slot: usize) -> bool {
-    (unsafe { sys::raw3(sys::SET_LINUX_SUP, tid as u64, notif_slot as u64, 0) }) == 1
+pub fn set_unix_sup(tid: usize, notif_slot: usize) -> bool {
+    (unsafe { sys::raw3(sys::SET_UNIX_SUP, tid as u64, notif_slot as u64, 0) }) == 1
 }
 
-/// Read GPR `idx` of a parked Linux guest (returns u64::MAX if not parked).
+/// Read GPR `idx` of a parked Unix guest (returns u64::MAX if not parked).
 pub fn sup_getregs(tid: usize, idx: usize) -> u64 {
     unsafe { sys::raw3(sys::SUP_GETREGS, tid as u64, idx as u64, 0) }
 }
@@ -671,7 +673,7 @@ pub fn sup_getregs_opt(tid: usize, idx: usize) -> Option<u64> {
     if v == u64::MAX { None } else { Some(v) }
 }
 
-/// Write GPR `idx` of a parked Linux guest (does not resume it).
+/// Write GPR `idx` of a parked Unix guest (does not resume it).
 pub fn sup_setregs(tid: usize, idx: usize, val: u64) -> bool {
     (unsafe { sys::raw3(sys::SUP_SETREGS, tid as u64, idx as u64, val) }) == 1
 }
@@ -682,10 +684,25 @@ pub fn sup_set_ret(tid: usize, val: u64) -> bool {
     (unsafe { sys::raw3(sys::SUP_SET_RET, tid as u64, val, 0) }) == 1
 }
 
+/// Copy `buf.len()` bytes from guest `tid`'s address space at `guest_va` into `buf`.
+/// Returns the byte count, or None if a guest page is unmapped. Lets a supervisor
+/// read a parked guest's write()/openat() buffers across address spaces.
+pub fn sup_readmem(tid: usize, guest_va: u64, buf: &mut [u8]) -> Option<usize> {
+    let r = unsafe { sys::raw4(sys::SUP_READMEM, tid as u64, guest_va, buf.as_mut_ptr() as u64, buf.len() as u64) };
+    if r == u64::MAX { None } else { Some(r as usize) }
+}
+
+/// Copy `buf` into guest `tid`'s address space at `guest_va` (e.g. deliver a
+/// read() result). Returns the byte count, or None on an unmapped guest page.
+pub fn sup_writemem(tid: usize, guest_va: u64, buf: &[u8]) -> Option<usize> {
+    let r = unsafe { sys::raw4(sys::SUP_WRITEMEM, tid as u64, guest_va, buf.as_ptr() as u64, buf.len() as u64) };
+    if r == u64::MAX { None } else { Some(r as usize) }
+}
+
 /// Arch GPR indices for the current target so supervisors name registers, not
 /// numbers. Excluded on base-linux (x86_64+linux) where delegation is unused and
 /// the arch cfg would otherwise collide.
-pub mod linux_reg {
+pub mod unix_reg {
     #[cfg(all(target_arch = "x86_64", not(target_os = "linux")))]
     pub const RET: usize = 14; // rax
     #[cfg(all(target_arch = "x86_64", not(target_os = "linux")))]
