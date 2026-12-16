@@ -333,6 +333,11 @@ pub fn create() -> u64 {
         // the same SET_SREGS but WITHOUT this cap and KVM forced 0xfee00C00 (x2APIC).
         { let mut cap = [0u32; 26]; cap[0] = 129; cap[1] = 0; cap[2] = 0b11;
           let _ = ioctl(vm as u64, KVM_ENABLE_CAP, cap.as_mut_ptr() as u64); }
+        // Enable KVM_CAP_TSC_DEADLINE_TIMER (72): the standalone HLT-probe (/tmp/lapictmr) enabled this
+        // and its in-kernel LAPIC timer self-fired + woke HLT. Its absence is a real difference between
+        // our VM and the probe.
+        { let mut cap = [0u32; 26]; cap[0] = 72; cap[1] = 0;
+          let _ = ioctl(vm as u64, KVM_ENABLE_CAP, cap.as_mut_ptr() as u64); }
         kdbg(0xEF0, rc_irq as u64 & 0xffff, 0);
         // KVM_CREATE_PIT2: in-kernel 8254 PIT (KVM_PIT_SPEAKER_DUMMY=0 -> plain). The kernel needs
         // the PIT to calibrate before switching to the LAPIC timer; without a ticking timer IRQ it
