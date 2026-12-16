@@ -922,7 +922,9 @@ static mut UART_MCR: u8 = 0x03;
 fn uart_out(port: u16, val: u8) {
     unsafe {
         match port & 7 {
-            0 => { if UART_LCR & 0x80 != 0 { UART_DLL = val; } else { sys6(1, 1, (&val as *const u8) as u64, 1, 0,0,0); } }
+            0 => { if UART_LCR & 0x80 != 0 { UART_DLL = val; } else {
+                sys6(1, 1, (&val as *const u8) as u64, 1, 0, 0, 0);
+            } }
             1 => { if UART_LCR & 0x80 != 0 { UART_DLM = val; } else { UART_IER = val; } }
             3 => { UART_LCR = val; }
             4 => { UART_MCR = val; }
@@ -930,15 +932,21 @@ fn uart_out(port: u16, val: u8) {
         }
     }
 }
+// Console RX: bytes the embedder feeds to the guest's COM1 RBR (0x3f8). LSR reports DATA-READY while
+// bytes remain so the guest tty reads them. (Mirrors main.rs's RX_BUF but on the flat KVM path.)
+static mut UART_RX_BUF: [u8; 1024] = [0u8; 1024];
+static mut UART_RX_LEN: usize = 0;
+static mut UART_RX_IDX: usize = 0;
+pub fn uart_rx_load(bytes: &[u8]) { unsafe { let n=bytes.len().min(UART_RX_BUF.len()); UART_RX_BUF[..n].copy_from_slice(&bytes[..n]); UART_RX_LEN=n; UART_RX_IDX=0; } }
 fn uart_in(port: u16) -> u8 {
     unsafe {
         match port & 7 {
-            0 => if UART_LCR & 0x80 != 0 { UART_DLL } else { 0 }, // RBR (no RX) / DLL
+            0 => { if UART_LCR & 0x80 != 0 { UART_DLL } else { if UART_RX_IDX < UART_RX_LEN { let b=UART_RX_BUF[UART_RX_IDX]; UART_RX_IDX+=1; b } else { 0 } } } // RBR / DLL
             1 => if UART_LCR & 0x80 != 0 { UART_DLM } else { UART_IER }, // DLM / IER
             2 => 0xC1,        // IIR: FIFOs enabled, no pending interrupt
             3 => UART_LCR,
             4 => UART_MCR,
-            5 => 0x60,        // LSR: THRE|TEMT (always ready to transmit)
+            5 => unsafe { 0x60 | if UART_RX_IDX < UART_RX_LEN { 0x01 } else { 0 } }, // LSR: THRE|TEMT (+DATA_READY)
             6 => 0xB0,        // MSR
             _ => 0,           // SCR
         }
