@@ -997,8 +997,13 @@ extern "C" fn tk_msi_entry(_arg: u64) -> ! {
         // kvm_apic_accept_irq vec 0xF0 from CPU0/KVM = its own LVT), whereas our NetBSD's in-kernel
         // LAPIC timer does not self-fire (no timer vec in trace); our software-injected 0xC0 is
         // accepted but the guest does not treat it as its clockintr (wrong vector vs its IDT/timer
-        // setup), so no scheduling progress. Next: make the guest LAPIC timer itself fire (TSC-deadline
-        // path / correct LVT) rather than injecting a software vector.
+        // setup), so no scheduling progress.
+        // FURTHER ftrace (standalone probe /tmp/lapictmr: HLT loop + periodic LVTT=0x200C0, SPIV=0x1EF,
+        // TDCR=0xB) PROVED KVM's in-kernel LAPIC timer DOES self-fire and wake a HLT vCPU (accept
+        // vec 0xC0 ~5700x in 1.5s). ehyp's guest LAPIC programming is byte-identical to ours and its
+        // timer fires at ~99Hz. So the KVM timer mechanism AND our guest's LAPIC setup are correct;
+        // the blocker is a run()-loop STATE issue (per-exit VMCS/SREGS rewrites likely resetting the
+        // LAPIC timer base or preventing a clean HLT). Next: audit per-exit writes in run().
         msi[0] = 0xFEE0_0000; msi[1] = 0; msi[2] = 0xC0; // guest LAPIC timer vector
         let fd = unsafe { TK_VMFD };
         unsafe { let _ = ioctl(fd as u64, KVM_SIGNAL_MSI, msi.as_mut_ptr() as u64); }
