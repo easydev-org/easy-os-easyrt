@@ -1147,12 +1147,19 @@ pub fn run(slot: u64) -> u64 {
             let elapsed = tsc1.wrapping_sub(tsc0);
             // HOST_TSC_HZ ~ 2.3e9; 0.3ms ~ 690000 cycles. Use a conservative 200000 (~90us).
             if unsafe { TIMER_INJECT_ON } && elapsed > 200_000 {
-                // The vCPU was parked in HLT (idle, no VM-exit for >~90us): the guest has no timer
-                // tick. Pulse the ISA timer line (GSI0/IRQ0) through its irqfd -- the same mechanism
-                // ehyp-kvm's tick thread uses. The guest already programmed IOAPIC0 RTE0 (IRQ0->GSI0,
-                // identity mapping), so this raises the timer interrupt and wakes the scheduler.
-                let gsi = unsafe { TIMER_TICK_GSI };
-                let _ = irq_line(slot, gsi, 1);
+                // The vCPU was parked in HLT (idle, no VM-exit for >~90us). Inject the guest's REAL LAPIC
+                // timer vector (read live from its LVT 0x320) via KVM_SIGNAL_MSI(0xFEE00000, vec) so the
+                // idle scheduler gets a genuine clockintr and can preempt/run a forked child (NetBSD's rc
+                // `$(ls)` after NETBSD-UP needs this). SIGNAL_MSI is a VM ioctl valid on this thread.
+                let mut l = [0u8; 1024];
+                let vec = if ioctl(v.vcpu_fd as u64, KVM_GET_LAPIC, l.as_mut_ptr() as u64) >= 0 {
+                    let lvt = u32::from_le_bytes([l[0x320],l[0x321],l[0x322],l[0x323]]);
+                    let mut vv = (lvt & 0xff) as u8;
+                    if vv < 0x20 || vv == 0xFF { vv = unsafe { TK_VEC }; }
+                    vv
+                } else { unsafe { TK_VEC } };
+                let _ = signal_msi(slot, vec);
+                let _ = elapsed;
             }
             return 0xFFFEu64; // distinct EINTR/idle-wake code (main.rs handles it, NOT as CPUID)
         }
