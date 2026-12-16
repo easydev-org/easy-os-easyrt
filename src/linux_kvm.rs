@@ -61,6 +61,8 @@ const KVM_SET_USER_MEMORY_REGION: u64 = ioc(1, 0x46, 32); // _IOW
 const KVM_CREATE_VCPU: u64          = ioc(0, 0x41, 0);
 const KVM_CREATE_IRQCHIP: u64       = ioc(0, 0x60, 0);
 const KVM_ENABLE_CAP: u64           = ioc(1, 0xa3, 104);
+const KVM_GET_IRQCHIP: u64           = ioc(3, 0x62, 520); // _IOWR struct kvm_irqchip (dummy[512]+8)
+const KVM_SET_IRQCHIP: u64           = ioc(2, 0x63, 520); // _IOR(0xAE,0x63,520) -- SET_IRQCHIP is _IOR dir=2, size 520
 const KVM_CREATE_PIT2: u64          = ioc(1, 0x77, 64);   // struct kvm_pit_config { __u32 flags; __u32 pad[15]; } = 64 bytes
 const KVM_GET_REGS: u64             = ioc(2, 0x81, 144);  // _IOR (18 u64)
 const KVM_SET_REGS: u64             = ioc(1, 0x82, 144);  // _IOW
@@ -535,6 +537,14 @@ pub fn dump_irr(slot: u64) -> (u64, u64) {
         (g(0x160) /*ISR vec C0*/, g(0x260) /*IRR vec C0*/) }
 }
 
+/// Read IOAPIC redirection entry `pin` (0..23) from the in-kernel IOAPIC.
+pub fn dump_rte_pin(slot: u64, pin: usize) -> u64 {
+    unsafe { let v = match VCPUS.get(slot as usize) { Some(v) if v.used => v, _ => return 0xDEAD };
+        let mut chip=[0u8;520]; chip[0..4].copy_from_slice(&2u32.to_le_bytes());
+        if ioctl(v.vm_fd as u64, KVM_GET_IRQCHIP, chip.as_mut_ptr() as u64) < 0 { return 0xDEAD; }
+        let o = 24 + pin*8; u64::from_le_bytes(chip[o..o+8].try_into().unwrap()) }
+}
+
 pub fn dump_rte2(slot: u64) -> (u64, u64) {
     unsafe {
         let v = match VCPUS.get(slot as usize) { Some(v) if v.used => v, _ => return (0xFFFFFFFF,0xFFFFFFFF) };
@@ -544,6 +554,29 @@ pub fn dump_rte2(slot: u64) -> (u64, u64) {
         let mut pic = [0u8; 520]; pic[0] = 0;
         let _ = ioctl(v.vm_fd as u64, ioc(3, 0x62, 520), pic.as_mut_ptr() as u64);
         (lo, (pic[10] as u64) | ((pic[11] as u64) << 8))
+    }
+}
+
+/// Force the in-kernel IOAPIC redirection table entry `pin` to deliver `vector` to the BSP LAPIC
+/// (dest 0, fixed delivery, unmasked, level). This makes an ISA line (GSI2 = PIT IRQ0) route to the
+/// guest's LAPIC timer vector regardless of APICBASE xAPIC/x2APIC mode, bypassing the LAPIC timer.
+pub fn force_ioapic_rte(slot: u64, pin: usize, vector: u8) -> (u64, u64) {
+    unsafe {
+        let v = match VCPUS.get(slot as usize) { Some(v) if v.used => v, _ => return (0,0) };
+        // struct kvm_irqchip { u32 chip_id; u32 pad; union { pic 16B; ioapic 216B } } = 224 bytes.
+        // kvm_ioapic_state { u64 base; u32 ioregsel; u32 id; u32 irr; u32 pad; u64 redirtbl[24] }.
+        let mut chip = [0u8; 520];
+        chip[0..4].copy_from_slice(&2u32.to_le_bytes()); // KVM_IRQCHIP_IOAPIC = 2
+        let grc = ioctl(v.vm_fd as u64, KVM_GET_IRQCHIP, chip.as_mut_ptr() as u64);
+        if grc < 0 { kdbg(0xE6, (grc as u64) & 0xffff, KVM_GET_IRQCHIP); return (0xDEAD,0); }
+        let rte_off = 24 + pin*8;
+        let before = u64::from_le_bytes(chip[rte_off..rte_off+8].try_into().unwrap());
+        // RTE: bits 0-7 vector, 8-10 delmode(0 fixed), 11 destmode(0 phys), 13 polarity(0 high),
+        // 15 trigger(1 level=1<<15), 16 mask(0=unmasked), 56-63 dest(0).
+        let rte: u64 = (vector as u64) | (1u64<<15);
+        chip[rte_off..rte_off+8].copy_from_slice(&rte.to_le_bytes());
+        let rc = ioctl(v.vm_fd as u64, KVM_SET_IRQCHIP, chip.as_ptr() as u64);
+        (before, rc as u64 & 0xffff)
     }
 }
 
@@ -938,16 +971,19 @@ extern "C" { fn easyrt_sigalrm_tick(); fn easyrt_sig_restorer(); }
 static mut TK_STACK: [u8; 128*1024] = [0; 128*1024];
 static mut TK_VMFD: i32 = -1;
 extern "C" fn tk_msi_entry(_arg: u64) -> ! {
-    let mut msi = [0u32; 8];
-    let addr: u64 = 0xFEE0_0000;
-    msi[0] = (addr & 0xffff_ffff) as u32;
-    msi[1] = (addr >> 32) as u32;
-    msi[2] = 0xC0; // NetBSD LAPIC timer vector (measured LVT_TMR=0x200C0)
+    // ISA IRQ0 (PIT) is wired to IOAPIC GSI2 (MP table IRQ0->GSI2). Each tick writes the GSI2 irqfd
+    // eventfd; KVM's in-kernel IOAPIC routes it to the BSP LAPIC as the guest's timer vector --
+    // independent of APICBASE xAPIC/x2APIC mode (which is what blocked SIGNAL_MSI).
     loop {
         let ts: [i64; 2] = [0, 1_000_000];
         unsafe { sys6(SYS_NANOSLEEP, ts.as_ptr() as u64, 0, 0, 0, 0, 0); }
         let fd = unsafe { TK_VMFD };
-        unsafe { let _ = ioctl(fd as u64, KVM_SIGNAL_MSI, msi.as_mut_ptr() as u64); }
+        // KVM_IRQ_LINE(vm_fd, {irq=GSI0, level=1}) then level=0: raises the in-kernel IOAPIC RTE0 pin,
+        // which we forced to vector 0xC0 -> delivered to the LAPIC regardless of APICBASE mode.
+        let mut hl = [0u32, 1u32]; // irq 0, level 1
+        let r1 = unsafe { ioctl(fd as u64, KVM_IRQ_LINE, hl.as_mut_ptr() as u64) };
+        let mut hl0 = [0u32, 0u32];
+        let r0 = unsafe { ioctl(fd as u64, KVM_IRQ_LINE, hl0.as_mut_ptr() as u64) };
     }
 }
 pub fn start_ticker(slot: u64) {
@@ -956,10 +992,14 @@ pub fn start_ticker(slot: u64) {
         TICKER_STARTED = true;
         let vm_fd = match VCPUS.get(slot as usize) { Some(v) if v.used => v.vm_fd, _ => return };
         TK_VMFD = vm_fd;
-        // Same-process thread (raw clone) posting KVM_SIGNAL_MSI(0xFEE00000,0xC0) every ~1ms while the
-        // main thread stays in KVM_RUN -- the ehyp-kvm tick mechanism. Same-process so the VM ioctl is
-        // valid (a forked child gets -EIO). A SIGALRM interrupting KVM_RUN corrupts guest state; a
-        // separate thread does not.
+        // Route the in-kernel IOAPIC RTE2 (GSI2 = ISA IRQ0/PIT) to vector 0xC0 (guest's timer vector),
+        // unmasked, level -- so an IRQ_LINE/irqfd on GSI2 is delivered to the LAPIC as a timer tick
+        // regardless of APICBASE mode. Then pre-register the GSI2 irqfd.
+        let _ = force_ioapic_rte(slot, 0, 0xC0);
+        let _ = ensure_irqfd(slot, 0);
+        // Same-process thread (raw clone) pulsing GSI2 via its irqfd every ~1ms while the main thread
+        // stays in KVM_RUN. Same-process so the VM ioctl/irqfd is valid; a separate thread avoids
+        // corrupting KVM_RUN state (SIGALRM does).
         let stack_top = TK_STACK.as_mut_ptr().add(TK_STACK.len()) as u64 & !0xf;
         let flags: u64 = 0x100 | 0x200 | 0x400 | 0x800 | 0x10000 | 0x40000;
         let r = sys6(SYS_CLONE, flags, stack_top, 0, 0, 0, 0);
