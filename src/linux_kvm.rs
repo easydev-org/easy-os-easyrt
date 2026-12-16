@@ -533,6 +533,16 @@ pub fn dump_lapic(slot: u64) -> (u64, u64) {
         (g(0xF0) | (g(0x320)<<32), g(0x380) | (g(0x390)<<32)) }
 }
 
+/// Full LAPIC state for diagnosing whether an IRQ is masked: (SVR, TPR, PPR, ISR@0xEC, IRR@0xEC).
+pub fn dump_lapic_full(slot: u64) -> [u64;5] {
+    unsafe { let v = match VCPUS.get(slot as usize) { Some(v) if v.used => v, _ => return [0xDEAD;5] };
+        let mut l=[0u8;1024];
+        if ioctl(v.vcpu_fd as u64, KVM_GET_LAPIC, l.as_mut_ptr() as u64) < 0 { return [0xDEAD;5]; }
+        let g=|o:usize| u32::from_le_bytes([l[o],l[o+1],l[o+2],l[o+3]]) as u64;
+        // 0xEC: ISR word at 0x100+7*16=0x170, IRR word at 0x200+7*16=0x270
+        [g(0xF0), g(0x80), g(0xA0), g(0x170), g(0x270)] }
+}
+
 pub fn dump_irr(slot: u64) -> (u64, u64) {
     unsafe { let v = match VCPUS.get(slot as usize) { Some(v) if v.used => v, _ => return (0xDEAD,0) };
         let mut l=[0u8;1024];
@@ -610,7 +620,12 @@ pub fn irq_line(slot: u64, gsi: u32, _level: u32) -> u64 {
                 j += 1;
             }
         }
-        // Signal the eventfd: write 1 (u64) -> KVM injects the GSI and wakes the vCPU.
+        // Signal the eventfd: write 1 (u64) -> KVM injects the GSI and wakes the vCPU. Only on ASSERT
+        // (level != 0): an irqfd is edge-per-signal, so writing on a DEASSERT (level==0) would RE-PULSE
+        // the line. A level-triggered virtio-mmio completion that the guest acks via InterruptACK (0x64)
+        // would then storm -- FreeBSD's ithread spins reading ISR forever. Deassert is a no-op for an
+        // irqfd (KVM re-arms on the guest's EOI), so simply don't write.
+        if _level == 0 { return 0; }
         let one: u64 = 1;
         let _ = sys6(1, efd as u64, (&one as *const u64) as u64, 8, 0, 0, 0); // write(efd, &1, 8)
         0
@@ -623,6 +638,14 @@ pub fn setmsrshadow(_slot: u64, _which: u32, _val: u64) -> u64 { 0 }
 pub fn setesi(slot: u64, val: u64) -> u64 {
     // RSI is GPR index 6 (Intel order) in the VMM's getgpr/setgpr.
     setgpr(slot, 6, val)
+}
+
+/// Read guest RSP (and RBP) via KVM_GET_REGS (the real value; VMCS 0x681c is shadow/stale on flat).
+pub fn get_rsp_rbp(slot: u64) -> (u64, u64) {
+    unsafe { let v = match VCPUS.get(slot as usize) { Some(v) if v.used => v, _ => return (u64::MAX,u64::MAX) };
+        let mut r = core::mem::zeroed::<KvmRegs>();
+        if ioctl(v.vcpu_fd as u64, KVM_GET_REGS, &mut r as *mut _ as u64) < 0 { return (u64::MAX,u64::MAX); }
+        (r.rsp, r.rbp) }
 }
 
 pub fn getgpr(slot: u64, idx: u64) -> u64 {
@@ -919,11 +942,19 @@ static mut UART_DLL: u8 = 0x01;
 static mut UART_DLM: u8 = 0x00;
 static mut UART_IER: u8 = 0x00;
 static mut UART_MCR: u8 = 0x03;
+// THR-empty interrupt state for the 16550 model. We emit every THR write to stdout immediately, so
+// the transmit holding register is ALWAYS empty right after a write -> a THRE (IER bit1) condition is
+// pending and must be reported in IIR and raised on GSI4 (COM1). Without this an interrupt-driven
+// console driver (NetBSD com0, "16-byte FIFO") fills one FIFO (16 bytes) and then sleeps forever
+// waiting for the THRE interrupt that never comes -- exactly the "Created tmpfs /d" / "=== NETBSD-UP =="
+// 16-byte stalls.
+static mut UART_THRE: bool = false;
 fn uart_out(port: u16, val: u8) {
     unsafe {
         match port & 7 {
             0 => { if UART_LCR & 0x80 != 0 { UART_DLL = val; } else {
                 sys6(1, 1, (&val as *const u8) as u64, 1, 0, 0, 0);
+                UART_THRE = true; // THR drained instantly -> THRE pending
             } }
             1 => { if UART_LCR & 0x80 != 0 { UART_DLM = val; } else { UART_IER = val; } }
             3 => { UART_LCR = val; }
@@ -932,6 +963,14 @@ fn uart_out(port: u16, val: u8) {
         }
     }
 }
+/// True while a THR-empty interrupt is pending AND the guest has enabled it (IER bit1). The run loop
+/// calls this from its idle path and raises GSI4 (COM1) when it returns true, so an interrupt-driven
+/// 16550 driver's next FIFO batch drains. Reading IIR (0x3fa) clears the pending bit.
+pub fn uart_thre_pending() -> bool { unsafe { (UART_IER & 0x02) != 0 && UART_THRE } }
+/// Force a THRE request (called after a marshal write so the idle loop notices even if the byte stream
+/// was already emitted inline). Idempotent.
+pub fn uart_kick_thre() { unsafe { if (UART_IER & 0x02) != 0 { UART_THRE = true; } } }
+
 // Console RX: bytes the embedder feeds to the guest's COM1 RBR (0x3f8). LSR reports DATA-READY while
 // bytes remain so the guest tty reads them. (Mirrors main.rs's RX_BUF but on the flat KVM path.)
 static mut UART_RX_BUF: [u8; 1024] = [0u8; 1024];
@@ -943,7 +982,7 @@ fn uart_in(port: u16) -> u8 {
         match port & 7 {
             0 => { if UART_LCR & 0x80 != 0 { UART_DLL } else { if UART_RX_IDX < UART_RX_LEN { let b=UART_RX_BUF[UART_RX_IDX]; UART_RX_IDX+=1; b } else { 0 } } } // RBR / DLL
             1 => if UART_LCR & 0x80 != 0 { UART_DLM } else { UART_IER }, // DLM / IER
-            2 => 0xC1,        // IIR: FIFOs enabled, no pending interrupt
+            2 => { if (UART_IER & 0x02) != 0 && UART_THRE { UART_THRE = false; 0x02 } else { 0xC1 } }, // IIR: THR-empty when TX int enabled & pending
             3 => UART_LCR,
             4 => UART_MCR,
             5 => unsafe { 0x60 | if UART_RX_IDX < UART_RX_LEN { 0x01 } else { 0 } }, // LSR: THRE|TEMT (+DATA_READY)
