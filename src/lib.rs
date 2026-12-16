@@ -56,6 +56,11 @@ pub mod sys {
     pub const CAP_COPY: u64 = 75;
     pub const CAP_COPY_NAMED: u64 = 127;
     pub const CAP_FIND_NAME: u64 = 128;
+    // Linux-syscall delegation (issue #4, option A).
+    pub const SET_LINUX_SUP: u64 = 129;  // (tid, notif_slot) -> 1/0
+    pub const SUP_GETREGS: u64 = 130;    // (tid, gpr_idx) -> value
+    pub const SUP_SETREGS: u64 = 131;    // (tid, gpr_idx, value) -> 1/0
+    pub const SUP_SET_RET: u64 = 132;    // (tid, value) -> 1/0
     pub const TASK_CREATE: u64 = 80;
     pub const SET_SUPERVISOR: u64 = 81;
     pub const FAULT_INFO: u64 = 82;
@@ -640,6 +645,63 @@ pub fn spawn_suspended(image: &[u8]) -> Option<usize> {
 /// Release a suspended task so it starts running. Returns true if it was suspended.
 pub fn start_task(tid: usize) -> bool {
     (unsafe { sys::raw3(sys::TASK_START, tid as u64, 0, 0) }) == 1
+}
+
+// ---- Linux-syscall delegation (issue #4, option A) -------------------------
+// A supervisor marks a guest, then services the guest's Linux `int 0x80`/`syscall`
+// by translating (nr, args) and writing back the result. The guest is parked in
+// ST_LINUX_SYSCALL on each syscall; wait on the supervisor notification, read the
+// guest's GPRs, translate, then sup_set_ret to resume. GPR indices are arch-defined
+// (see kernel arch::LINUX_* and `linux_reg` below).
+
+/// Mark `tid` as a delegated Linux guest supervised by the caller, delivering a
+/// notification on the caller's `notif_slot` for each guest syscall.
+pub fn set_linux_sup(tid: usize, notif_slot: usize) -> bool {
+    (unsafe { sys::raw3(sys::SET_LINUX_SUP, tid as u64, notif_slot as u64, 0) }) == 1
+}
+
+/// Read GPR `idx` of a parked Linux guest (returns u64::MAX if not parked).
+pub fn sup_getregs(tid: usize, idx: usize) -> u64 {
+    unsafe { sys::raw3(sys::SUP_GETREGS, tid as u64, idx as u64, 0) }
+}
+
+/// Convenience: read GPR `idx` as Option (None when the guest isn't parked).
+pub fn sup_getregs_opt(tid: usize, idx: usize) -> Option<u64> {
+    let v = sup_getregs(tid, idx);
+    if v == u64::MAX { None } else { Some(v) }
+}
+
+/// Write GPR `idx` of a parked Linux guest (does not resume it).
+pub fn sup_setregs(tid: usize, idx: usize, val: u64) -> bool {
+    (unsafe { sys::raw3(sys::SUP_SETREGS, tid as u64, idx as u64, val) }) == 1
+}
+
+/// Set the guest's return register (arch rax/a0), advance its saved RIP past the
+/// syscall instruction, and resume it.
+pub fn sup_set_ret(tid: usize, val: u64) -> bool {
+    (unsafe { sys::raw3(sys::SUP_SET_RET, tid as u64, val, 0) }) == 1
+}
+
+/// Arch GPR indices for the current target so supervisors name registers, not
+/// numbers. Excluded on base-linux (x86_64+linux) where delegation is unused and
+/// the arch cfg would otherwise collide.
+pub mod linux_reg {
+    #[cfg(all(target_arch = "x86_64", not(target_os = "linux")))]
+    pub const RET: usize = 14; // rax
+    #[cfg(all(target_arch = "x86_64", not(target_os = "linux")))]
+    pub const PC: usize = 18;  // rip
+    #[cfg(all(target_arch = "aarch64", not(target_os = "linux")))]
+    pub const RET: usize = 0;  // x[0] (a0)
+    #[cfg(all(target_arch = "aarch64", not(target_os = "linux")))]
+    pub const PC: usize = 31;  // elr
+    #[cfg(all(target_arch = "riscv64", not(target_os = "linux")))]
+    pub const RET: usize = 9;  // regs[9] = x10 (a0)
+    #[cfg(all(target_arch = "riscv64", not(target_os = "linux")))]
+    pub const PC: usize = 31;  // mepc
+    #[cfg(target_os = "linux")]
+    pub const RET: usize = 14; // base-linux: delegation unused
+    #[cfg(target_os = "linux")]
+    pub const PC: usize = 18;
 }
 
 /// Wait for child `tid`; returns its exit code.
