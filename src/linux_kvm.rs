@@ -77,7 +77,8 @@ const SYS_FORK: u64                 = 57;
 const SYS_RT_SIGACTION: u64         = 13;
 const SYS_SETITIMER: u64            = 38;
 const KVM_GET_LAPIC: u64            = ioc(2, 0x60, 1024); // _IOR struct kvm_lapic_state (1024 bytes)
-const KVM_SIGNAL_MSI: u64           = ioc(1, 0xa5, 32);   // _IOW struct kvm_msi (32 bytes)
+const KVM_SIGNAL_MSI: u64           = ioc(1, 0xa5, 32);
+const KVM_INTERRUPT: u64            = 0xAE61; // _IO(KVMIO,0x61): inject a vector directly into the vCPU   // _IOW struct kvm_msi (32 bytes)
 const SIGALRM: u64                  = 14;
 const ITIMER_REAL: u64              = 0;
 const KVM_GET_XCRS: u64             = ioc(2, 0xa6, 0);    // _IOR (variable)
@@ -318,6 +319,7 @@ pub fn create() -> u64 {
         let vm = ioctl(kvm as u64, KVM_CREATE_VM, 0);
         if vm < 0 { return u64::MAX; }
         let rc_irq = ioctl(vm as u64, KVM_CREATE_IRQCHIP, 0); // in-kernel PIC/IOAPIC
+        kdbg(0xEF0, rc_irq as u64 & 0xffff, 0);
         // KVM_CREATE_PIT2: in-kernel 8254 PIT (KVM_PIT_SPEAKER_DUMMY=0 -> plain). The kernel needs
         // the PIT to calibrate before switching to the LAPIC timer; without a ticking timer IRQ it
         // panics "IO-APIC + timer doesn't work".
@@ -456,6 +458,32 @@ pub fn signal_msi(slot: u64, vector: u8) -> u64 {
 }
 
 /// Diagnostic: return (IOAPIC RTE2 low32, PIC master IMR) for slot 0.
+/// Diagnostic: (rflags, [SVR, TPR, LVT_TMR]) for slot 0. IF = rflags bit 9; LAPIC SVR bit8=enabled.
+/// Inject `vector` directly into the vCPU's pending interrupt (KVM_INTERRUPT), bypassing the LAPIC.
+/// Works for an IF=1 HLTed vCPU even when GET_LAPIC is unavailable: KVM posts it to the VM-entry
+/// interruption-info and wakes the vCPU. This is the timer-tick delivery for the flat backend.
+pub fn inject_interrupt(slot: u64, vector: u8) -> u64 {
+    unsafe {
+        let v = match VCPUS.get(slot as usize) { Some(v) if v.used => v, _ => return u64::MAX };
+        let arg: u32 = vector as u32;
+        let r = ioctl(v.vcpu_fd as u64, KVM_INTERRUPT, &arg as *const u32 as u64);
+        if r < 0 { u64::MAX } else { 0 }
+    }
+}
+
+pub fn dump_state(slot: u64) -> (u64, [u32;3]) {
+    unsafe {
+        let v = match VCPUS.get(slot as usize) { Some(v) if v.used => v, _ => return (u64::MAX,[0;3]) };
+        let mut r = core::mem::zeroed::<KvmRegs>();
+        let _ = ioctl(v.vcpu_fd as u64, KVM_GET_REGS, &mut r as *mut _ as u64);
+        let mut l = [0u8; 1024];
+        let rc = ioctl(v.vcpu_fd as u64, ioc(2,0x60,1024), l.as_mut_ptr() as u64);
+        let g = |o: usize| u32::from_le_bytes([l[o],l[o+1],l[o+2],l[o+3]]);
+        let arr = if rc >= 0 { [g(0xF0), g(0x80), g(0x320)] } else { [0xDEAD,0xDEAD,0xDEAD] };
+        (r.rflags, arr)
+    }
+}
+
 pub fn dump_rte2(slot: u64) -> (u64, u64) {
     unsafe {
         let v = match VCPUS.get(slot as usize) { Some(v) if v.used => v, _ => return (0xFFFFFFFF,0xFFFFFFFF) };
@@ -841,25 +869,25 @@ fn build_boot_pagetables() -> Option<u64> {
 // inherits the irqfd eventfds; writing them makes KVM inject the GSI into the parent's vCPU and
 // wake it from kvm_vcpu_block. This is the host timer that gives a tickless BSD guest its ticks.
 static mut TICKER_STARTED: bool = false;
-pub fn start_ticker(slot: u64) {
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".global easyrt_sigalrm_tick", "easyrt_sigalrm_tick:", "ret",
+    ".global easyrt_sig_restorer", "easyrt_sig_restorer:",
+    "mov rax, 15", "syscall",
+);
+extern "C" { fn easyrt_sigalrm_tick(); fn easyrt_sig_restorer(); }
+pub fn start_ticker(_slot: u64) {
     unsafe {
         if TICKER_STARTED { return; }
         TICKER_STARTED = true;
-        let fd0 = ensure_irqfd(slot, 0);   // PIT IRQ0 / GSI0
-        let fd2 = ensure_irqfd(slot, 2);   // standard timer line / GSI2
-        let pid = sys6(SYS_FORK, 0, 0, 0, 0, 0, 0);
-        if pid != 0 {
-            return; // parent: keep running the vCPU
-        }
-        // Child: forever pulse the timer lines at ~1 kHz.
-        loop {
-            let ts: [i64; 2] = [0, 1_000_000];
-            sys6(SYS_NANOSLEEP, ts.as_ptr() as u64, 0, 0, 0, 0, 0);
-            let one: u64 = 1;
-            let _ = signal_msi(slot, 0x20); // direct LAPIC vector 0x20 (PIC IRQ0 / attimer)
-            if fd0 >= 0 { sys6(1, fd0 as u64, (&one as *const u64) as u64, 8, 0, 0, 0); }
-            if fd2 >= 0 { sys6(1, fd2 as u64, (&one as *const u64) as u64, 8, 0, 0, 0); }
-        }
+        #[repr(C)] struct KSigaction { handler: u64, flags: u64, restorer: u64, mask: u64 }
+        let act = KSigaction { handler: easyrt_sigalrm_tick as usize as u64, flags: 0x0400_0000,
+            restorer: easyrt_sig_restorer as usize as u64, mask: 0 };
+        let _ = sys6(SYS_RT_SIGACTION, SIGALRM, &act as *const _ as u64, 0, 8, 0, 0);
+        #[repr(C)] struct Timeval { sec: i64, usec: i64 }
+        #[repr(C)] struct Itimerval { interval: Timeval, value: Timeval }
+        let it = Itimerval { interval: Timeval{sec:0,usec:1000}, value: Timeval{sec:0,usec:1000} };
+        let _ = sys6(SYS_SETITIMER, ITIMER_REAL, &it as *const _ as u64, 0, 0, 0, 0);
     }
 }
 
