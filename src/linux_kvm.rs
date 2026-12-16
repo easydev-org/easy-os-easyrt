@@ -73,6 +73,7 @@ const KVM_IRQFD: u64                = ioc(1, 0x76, 32);   // _IOW struct kvm_irq
 const SYS_EVENTFD2: u64             = 290;
 const SYS_CLONE: u64                = 56;
 const SYS_NANOSLEEP: u64            = 35;
+const SYS_FORK: u64                 = 57;
 const SYS_RT_SIGACTION: u64         = 13;
 const SYS_SETITIMER: u64            = 38;
 const KVM_GET_LAPIC: u64            = ioc(2, 0x60, 1024); // _IOR struct kvm_lapic_state (1024 bytes)
@@ -419,6 +420,25 @@ pub fn exitinfo(slot: u64, which: u64) -> u64 {
 /// `level` is ignored (irqfd is edge per signal) -- kept for API symmetry.
 static mut IRQFD_KEY: [u64; 4] = [0; 4];
 static mut IRQFD_FD: [i32; 4] = [-1; 4];
+
+/// Ensure an irqfd exists for (slot,gsi); return its eventfd (>=0) or -1. Used by irq_line and the
+/// forked ticker (which writes this eventfd from a child process to wake the parent's vCPU).
+pub fn ensure_irqfd(slot: u64, gsi: u32) -> i32 {
+    unsafe {
+        let v = match VCPUS.get(slot as usize) { Some(v) if v.used => v, _ => return -1 };
+        let key = (slot << 32) | gsi as u64;
+        let mut i = 0usize;
+        while i < 4 { if IRQFD_KEY[i] == key && IRQFD_FD[i] >= 0 { return IRQFD_FD[i]; } i += 1; }
+        let fd = sys6(SYS_EVENTFD2, 0, 0, 0, 0, 0, 0);
+        if fd < 0 { return -1; }
+        let mut kf = [0u32; 8];
+        kf[0] = fd as u32; kf[1] = gsi; kf[2] = 0; kf[3] = 0;
+        if ioctl(v.vm_fd as u64, KVM_IRQFD, kf.as_mut_ptr() as u64) < 0 { return -1; }
+        let mut j = 0usize;
+        while j < 4 { if IRQFD_FD[j] < 0 { IRQFD_KEY[j] = key; IRQFD_FD[j] = fd as i32; return fd as i32; } j += 1; }
+        -1
+    }
+}
 
 pub fn irq_line(slot: u64, gsi: u32, _level: u32) -> u64 {
     unsafe {
@@ -786,6 +806,32 @@ fn build_boot_pagetables() -> Option<u64> {
     wr(PDPTE, PDE | 0x03);
     let mut i = 0u64; while i < 512 { wr(PDE + i*8, (i<<21) | 0x83); i+=1; } // [0,1GiB) 2MiB pages
     Some(PML4)
+}
+
+// ---- forked periodic-timer ticker (robust alternative to a clone thread) ------
+// fork() gives the child its own stack/TLS-free context (no freestanding-clone crash). The child
+// inherits the irqfd eventfds; writing them makes KVM inject the GSI into the parent's vCPU and
+// wake it from kvm_vcpu_block. This is the host timer that gives a tickless BSD guest its ticks.
+static mut TICKER_STARTED: bool = false;
+pub fn start_ticker(slot: u64) {
+    unsafe {
+        if TICKER_STARTED { return; }
+        TICKER_STARTED = true;
+        let fd0 = ensure_irqfd(slot, 0);   // PIT IRQ0 / GSI0
+        let fd2 = ensure_irqfd(slot, 2);   // standard timer line / GSI2
+        let pid = sys6(SYS_FORK, 0, 0, 0, 0, 0, 0);
+        if pid != 0 {
+            return; // parent: keep running the vCPU
+        }
+        // Child: forever pulse the timer lines at ~1 kHz.
+        loop {
+            let ts: [i64; 2] = [0, 1_000_000];
+            sys6(SYS_NANOSLEEP, ts.as_ptr() as u64, 0, 0, 0, 0, 0);
+            let one: u64 = 1;
+            if fd0 >= 0 { sys6(1, fd0 as u64, (&one as *const u64) as u64, 8, 0, 0, 0); }
+            if fd2 >= 0 { sys6(1, fd2 as u64, (&one as *const u64) as u64, 8, 0, 0, 0); }
+        }
+    }
 }
 
 pub fn run(slot: u64) -> u64 {
