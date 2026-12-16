@@ -67,7 +67,8 @@ const KVM_GET_SREGS: u64            = ioc(2, 0x83, 312);  // _IOR (13*? -> see s
 const KVM_SET_SREGS: u64            = ioc(1, 0x84, 312);  // _IOW
 const KVM_RUN: u64                  = ioc(0, 0x80, 0);
 const KVM_IRQ_LINE: u64             = ioc(1, 0x61, 8);    // _IOW (u32 irq + u32 level)
-const KVM_SET_MSRS: u64             = ioc(1, 0x89, 0);    // _IOW (variable)
+const KVM_SET_MSRS: u64             = ioc(1, 0x89, 8);    // _IOW (header size 8)
+const KVM_GET_MSRS: u64             = ioc(3, 0x88, 8);    // _IOWR (header size 8)
 const KVM_IRQFD: u64                = ioc(1, 0x76, 32);   // _IOW struct kvm_irqfd{fd,gsi,flags,resamplefd,pad[16]}
 const SYS_EVENTFD2: u64             = 290;
 const SYS_RT_SIGACTION: u64         = 13;
@@ -636,6 +637,23 @@ fn set_xcr0(vcpu_fd: u64) {
 
 // Write one MSR into KVM for real (not the VMM's shadow). Used for guest architectural MSRs
 // (EFER, FS/GS base, syscall MSRs) that MUST take effect in KVM, not just the VMCS shadow.
+fn kvm_get_msrs(vcpu_fd: u64, idxs: &[u32], out: &mut [u64]) -> bool {
+    // struct kvm_msrs { u32 nmsrs; u32 pad; struct kvm_msr_entry { u32 index; u32 reserved; u64 data; } entries[]; }
+    #[repr(C)] struct E { index: u32, reserved: u32, data: u64 }
+    // up to 8 entries on stack
+    let mut n = idxs.len().min(8);
+    // struct kvm_msrs { u32 nmsrs; u32 pad; struct kvm_msr_entry entries[]; } -> entries at byte 8.
+    let mut buf = [0u64; 1 + 2*8]; // nmsrs+pad (8 bytes) + entries[8] (16 bytes each)
+    buf[0] = n as u64; // nmsrs in low 32, pad in high 32 (0)
+    let ep = unsafe { core::ptr::addr_of_mut!(buf[1]) as *mut E };
+    for i in 0..n { unsafe { (*ep.add(i)).index = idxs[i]; (*ep.add(i)).reserved = 0; (*ep.add(i)).data = 0; } }
+    let r = unsafe { ioctl(vcpu_fd, KVM_GET_MSRS, buf.as_mut_ptr() as u64) };
+    if r < 0 { return false; }
+    n = (buf[0] as usize).min(n);
+    for i in 0..n { out[i] = unsafe { (*ep.add(i)).data }; }
+    true
+}
+
 fn kvm_set_msr(vcpu_fd: u64, idx: u32, data: u64) -> bool {
     // struct kvm_msrs { __u32 nmsrs; __u32 pad; struct kvm_msr_entry { __u32 index; __u32 reserved; __u64 data; } entries[]; }
     #[repr(C)] struct MsrEntry { index: u32, reserved: u32, data: u64 }
@@ -805,100 +823,64 @@ pub fn run(slot: u64) -> u64 {
         let krun = v.run;
         if krun.is_null() { return u64::MAX; }
         if ioctl(v.vcpu_fd as u64, KVM_RUN, 0) < 0 {
+            // EINTR/EAGAIN -> treat as a benign yield.
             return KVM_EXIT_INTR as u64;
         }
         let reason = core::ptr::read_volatile(krun.add(RUN_EXIT_REASON) as *const u32);
         match reason {
             KVM_EXIT_IO => {
                 let u = krun.add(RUN_UNION);
-                let dir = *u;                       // 0=IN 1=OUT
-                let size = *u.add(1) as u8;
+                let dir = *u; let size = *u.add(1) as u8;
                 let port = core::ptr::read_unaligned(u.add(2) as *const u16);
                 let data_off = core::ptr::read_unaligned(u.add(8) as *const u64) as usize;
-                // EXIT_QUALIFICATION for an I/O exit: [15]=in/out,[2:0]=size-1,[31:16]=port
                 let qual = ((port as u64) << 16) | ((size as u64 - 1) & 7) | ((dir as u64 & 1));
                 v.exit_qual = qual;
                 if dir == 1 {
-                    // OUT: put the data into RAX so the VMM's getgpr(RAX) reads it.
-                    let mut val: u64 = 0;
-                    let mut i = 0usize;
-                    while i < size as usize {
-                        val |= (*krun.add(data_off + i) as u64) << (i * 8);
-                        i += 1;
-                    }
+                    let mut val: u64 = 0; let mut i = 0usize;
+                    while i < size as usize { val |= (*krun.add(data_off + i) as u64) << (i * 8); i += 1; }
                     if (0x3f8..=0x3ff).contains(&port) { uart_out(port, val as u8); }
                     let mut r = core::mem::zeroed::<KvmRegs>();
                     let _ = ioctl(v.vcpu_fd as u64, KVM_GET_REGS, &mut r as *mut _ as u64);
                     r.rax = val;
                     let _ = ioctl(v.vcpu_fd as u64, KVM_SET_REGS, &r as *const _ as u64);
                 } else {
-                    // IN: KVM reads the result from kvm_run.io.data, not RAX. Ask the VMM's device
-                    // model (registered hook) and write `size` bytes there.
                     let val = if (0x3f8..=0x3ff).contains(&port) { uart_in(port) as u64 }
                               else { match unsafe { PIO_IN } { Some(f) => f(port, size), None => 0 } };
                     let mut i = 0usize;
                     while i < size as usize { *krun.add(data_off + i) = ((val >> (i * 8)) & 0xff) as u8; i += 1; }
-
                 }
-                30 // EXIT_IO
+                30
             }
-            KVM_EXIT_HLT => 12,           // EXIT_HLT
-            KVM_EXIT_SHUTDOWN => 2,       // EXIT_TRIPLE_FAULT -> Shutdown
+            KVM_EXIT_HLT => 12,
+            KVM_EXIT_SHUTDOWN => 2,
             KVM_EXIT_MMIO => {
-                // KVM has fully decoded the faulting MMIO instruction and advanced RIP. Service the
-                // device model directly here (the microkernel path instead re-decodes the MOV via
-                // `region_va + rip`, which faults for the kernel's high-half VA). For a read, place
-                // the result into kvm_run.mmio.data so KVM delivers it to the guest; for a write we
-                // already have the data. Then Yield so the run loop re-enters and the guest continues.
                 let u = krun.add(RUN_UNION);
                 let gpa = core::ptr::read_unaligned(u as *const u64);
                 let len = core::ptr::read_unaligned(u.add(16) as *const u32) as u8;
                 let is_write = *u.add(20) != 0;
-                let mut val: u64 = 0;
-                let mut i = 0usize;
-                while i < len as usize && i < 8 {
-                    let b = *u.add(8 + i) as u64;
-                    if is_write { val |= b << (i * 8); }
-                    i += 1;
-                }
+                let mut val: u64 = 0; let mut i = 0usize;
+                while i < len as usize && i < 8 { let b = *u.add(8 + i) as u64; if is_write { val |= b << (i * 8); } i += 1; }
                 if let Some(f) = unsafe { MMIO_HOOK } {
                     let r = f(gpa, len, is_write, val);
-                    if !is_write {
-                        let mut i = 0usize;
-                        while i < len as usize && i < 8 {
-                            *u.add(8 + i) = ((r >> (i * 8)) & 0xff) as u8;
-                            i += 1;
-                        }
-                    }
+                    if !is_write { let mut i = 0usize; while i < len as usize && i < 8 { *u.add(8 + i) = ((r >> (i * 8)) & 0xff) as u8; i += 1; } }
                 }
                 v.exit_qual = gpa;
-                1 // Yield: KVM re-enters with RIP already past the MMIO instruction
+                1
             }
-            KVM_EXIT_IRQ_WINDOW_OPEN => 1, // EXIT_EXTERNAL_INT -> Yield
+            KVM_EXIT_IRQ_WINDOW_OPEN => 1,
             KVM_EXIT_X86_WRMSR => {
                 let u = krun.add(RUN_UNION);
                 let idx = core::ptr::read_unaligned(u.add(12) as *const u32);
                 let data = core::ptr::read_unaligned(u.add(4) as *const u64);
-                // Architectural MSRs the guest expects to take effect immediately: write them into
-                // KVM for real (the VMM's vmwrite only updates the shadow VMCS, which KVM ignores).
-                // EFER(0xc0000080), FS_BASE(0xc0000100), GS_BASE(0xc0000101),
-                // KERNEL_GS_BASE(0xc0000102), STAR(0xc0000081)/LSTAR(..82)/CSTAR(..83)/FMASK(..84),
-                // SYSENTER_*(0x174/175/176), APIC_BASE(0x1b), and the TSC-family are all handled here.
                 if kvm_set_msr(v.vcpu_fd as u64, idx, data) {
-                    // KVM accepted it for real; the guest can continue past the wrmsr.
-                    return 1; // Yield -> VMM Continue -> re-run (RIP already past wrmsr in KVM)
+                    return 1;
                 }
-                // KVM refused this MSR. Do NOT bounce it back to the VMM (it only does a shadow
-                // vmwrite, so re-running hits the same wrmsr forever = death loop). Log once and
-                // swallow it: skip the instruction by advancing RIP past the wrmsr and yield.
                 { static mut LOGGED: u64 = 0; unsafe { if LOGGED < 40 { LOGGED += 1; kdbg(0xE0, idx as u64, data); } } }
                 let mut r = core::mem::zeroed::<KvmRegs>();
                 let _ = ioctl(v.vcpu_fd as u64, KVM_GET_REGS, &mut r as *mut _ as u64);
-                r.rcx = idx as u64;
-                r.rax = data & 0xffff_ffff;
-                r.rdx = data >> 32;
+                r.rcx = idx as u64; r.rax = data & 0xffff_ffff; r.rdx = data >> 32;
                 let _ = ioctl(v.vcpu_fd as u64, KVM_SET_REGS, &r as *const _ as u64);
-                32 // EXIT_WRMSR
+                32
             }
             KVM_EXIT_X86_RDMSR => {
                 let u = krun.add(RUN_UNION);
