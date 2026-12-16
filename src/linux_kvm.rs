@@ -860,6 +860,12 @@ fn apply_shadow_sregs(v: &KvmVcpu, s: &mut KvmSregs) {
         s.cr4 = cr4;
     }
     if has(VMCS_GUEST_EFER) { s.efer = g(VMCS_GUEST_EFER); }
+    // Force APICBASE to xAPIC (0xfee00900): base 0xFEE00000, bit11 BSP-enable, bit10 (x2APIC) CLEAR.
+    // MEASURED (controlled probe): with CPUID leaf1 ECX[21] clear (our policy) a guest WRMSR that
+    // enables x2APIC is REJECTED by KVM and APICBASE stays 0xfee00900 -- but only if we actually SET
+    // it to xAPIC here. This line was lost in earlier edits so SET_SREGS passed KVM's x2APIC default
+    // (0xfee00C00), which is why every guest ended up x2APIC and IOAPIC/MSI vec-0xC0 never delivered.
+    s.apic_base = 0xFEE0_0900;
 }
 
 fn load_guest_regs(v: &KvmVcpu, cur: KvmRegs) -> KvmRegs {
@@ -983,9 +989,10 @@ extern "C" fn tk_msi_entry(_arg: u64) -> ! {
         // Level-triggered: assert GSI0 high and LEAVE it high (guest EOIs by acking); a 1->0 pulse
         // right after can be dropped before the IOAPIC relays it. Toggle off then on each ms so a
         // pending edge isn't lost either: assert high, and let it stay asserted (idempotent).
-        let mut hl = [0u32, 1u32]; // irq 0, level 1
-        let r1 = unsafe { ioctl(fd as u64, KVM_IRQ_LINE, hl.as_mut_ptr() as u64) };
-        let r0 = 0i64;
+        let mut msi = [0u32; 8];
+        msi[0] = 0xFEE0_0000; msi[1] = 0; msi[2] = 0xC0; // addr, hi, data=vec 0xC0
+        let fd = unsafe { TK_VMFD };
+        unsafe { let _ = ioctl(fd as u64, KVM_SIGNAL_MSI, msi.as_mut_ptr() as u64); }
     }
 }
 pub fn start_ticker(slot: u64) {
