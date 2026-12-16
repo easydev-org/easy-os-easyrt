@@ -60,6 +60,7 @@ const KVM_GET_VCPU_MMAP_SIZE: u64   = ioc(0, 0x04, 0);
 const KVM_SET_USER_MEMORY_REGION: u64 = ioc(1, 0x46, 32); // _IOW
 const KVM_CREATE_VCPU: u64          = ioc(0, 0x41, 0);
 const KVM_CREATE_IRQCHIP: u64       = ioc(0, 0x60, 0);
+const KVM_ENABLE_CAP: u64           = ioc(1, 0xa3, 104);
 const KVM_CREATE_PIT2: u64          = ioc(1, 0x77, 64);   // struct kvm_pit_config { __u32 flags; __u32 pad[15]; } = 64 bytes
 const KVM_GET_REGS: u64             = ioc(2, 0x81, 144);  // _IOR (18 u64)
 const KVM_SET_REGS: u64             = ioc(1, 0x82, 144);  // _IOW
@@ -325,6 +326,11 @@ pub fn create() -> u64 {
         let vm = ioctl(kvm as u64, KVM_CREATE_VM, 0);
         if vm < 0 { return u64::MAX; }
         let rc_irq = ioctl(vm as u64, KVM_CREATE_IRQCHIP, 0); // in-kernel PIC/IOAPIC
+        // Enable KVM_CAP_X2APIC_API (129, USE_32BIT_IDS|DISABLE_BROADCAST_QUIRK), exactly like ehyp-kvm
+        // does BEFORE SET_SREGS. ehyp then sets apic_base=0xfee00900 (xAPIC) and KVM honours it; we did
+        // the same SET_SREGS but WITHOUT this cap and KVM forced 0xfee00C00 (x2APIC).
+        { let mut cap = [0u32; 26]; cap[0] = 129; cap[1] = 0; cap[2] = 0b11;
+          let _ = ioctl(vm as u64, KVM_ENABLE_CAP, cap.as_mut_ptr() as u64); }
         kdbg(0xEF0, rc_irq as u64 & 0xffff, 0);
         // KVM_CREATE_PIT2: in-kernel 8254 PIT (KVM_PIT_SPEAKER_DUMMY=0 -> plain). The kernel needs
         // the PIT to calibrate before switching to the LAPIC timer; without a ticking timer IRQ it
@@ -985,6 +991,12 @@ pub fn run(slot: u64) -> u64 {
             // Only the 64-bit bzImage path wants the Firecracker identity tables. 32-bit PVH enters
             // with paging OFF (EFER.LME=0); forcing CR3/PAE there is wrong.
             if has_lme(v) { if let Some(cr3) = build_boot_pagetables() { s.cr3 = cr3; } }
+            // Replicate ehyp-kvm's pre-run SET_MSRS sequence exactly (captured via LD_PRELOAD). These
+            // prime MTRRdefType/MISC_ENABLE/TSC/TSC_DEADLINE etc. as qemu/ehyp do before SET_SREGS.
+            for (mi, md) in [(0x2ffu32, 0x806u64), (0x1a0, 1), (0x10, 0), (0x6e0, 0),
+                             (0xfe, 0x508), (0x8b, 0xd00042100000000), (0x10a, 0xc02a0eb), (0x345, 0x2000)] {
+                let _ = kvm_set_msr(v.vcpu_fd as u64, mi, md);
+            }
             let ssr = ioctl(v.vcpu_fd as u64, KVM_SET_SREGS, &mut s as *mut _ as u64);
             if ssr < 0 { return u64::MAX; }
             {
