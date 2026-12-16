@@ -989,6 +989,7 @@ core::arch::global_asm!(
 extern "C" { fn easyrt_sigalrm_tick(); fn easyrt_sig_restorer(); }
 static mut TK_STACK: [u8; 128*1024] = [0; 128*1024];
 static mut TK_VMFD: i32 = -1;
+static mut TK_VEC: u8 = 0xEC; // guest LVT timer vector (read live via GET_LAPIC)
 extern "C" fn tk_msi_entry(_arg: u64) -> ! {
     // ISA IRQ0 (PIT) is wired to IOAPIC GSI2 (MP table IRQ0->GSI2). Each tick writes the GSI2 irqfd
     // eventfd; KVM's in-kernel IOAPIC routes it to the BSP LAPIC as the guest's timer vector --
@@ -1017,17 +1018,38 @@ extern "C" fn tk_msi_entry(_arg: u64) -> ! {
         // timer fires at ~99Hz. So the KVM timer mechanism AND our guest's LAPIC setup are correct;
         // the blocker is a run()-loop STATE issue (per-exit VMCS/SREGS rewrites likely resetting the
         // LAPIC timer base or preventing a clean HLT). Next: audit per-exit writes in run().
-        msi[0] = 0xFEE0_0000; msi[1] = 0; msi[2] = 0xC0; // guest LAPIC timer vector
+        msi[0] = 0xFEE0_0000; msi[1] = 0; msi[2] = unsafe { TK_VEC } as u32; // guest LVT timer vector (read live)
         let fd = unsafe { TK_VMFD };
         unsafe { let _ = ioctl(fd as u64, KVM_SIGNAL_MSI, msi.as_mut_ptr() as u64); }
+    }
+}
+/// Read the guest's live LVT timer vector (0x320) and update the ticker's target vector. Called from
+/// the vCPU-owning thread (run loop) because GET_LAPIC is a vcpu ioctl; the ticker clone-thread cannot.
+pub fn refresh_tick_vec(slot: u64) {
+    unsafe { let v = match VCPUS.get(slot as usize) { Some(v) if v.used => v, _ => return };
+        let mut l=[0u8;1024];
+        if ioctl(v.vcpu_fd as u64, KVM_GET_LAPIC, l.as_mut_ptr() as u64) >= 0 {
+            let lvt = u32::from_le_bytes([l[0x320],l[0x321],l[0x322],l[0x323]]);
+            let vec=(lvt & 0xff) as u8; if vec>=0x20 && vec!=0xFF { TK_VEC=vec; }
+        }
     }
 }
 pub fn start_ticker(slot: u64) {
     unsafe {
         if TICKER_STARTED { return; }
         TICKER_STARTED = true;
-        let vm_fd = match VCPUS.get(slot as usize) { Some(v) if v.used => v.vm_fd, _ => return };
+        let vv = match VCPUS.get(slot as usize) { Some(v) if v.used => v, _ => return };
+        let vm_fd = vv.vm_fd;
         TK_VMFD = vm_fd;
+        // Read the guest's REAL LAPIC timer vector from its LVT (0x320) via GET_LAPIC and deliver THAT
+        // (ftrace showed NetBSD's timer vector is 0xEC = Xintr_lapic_ltimer, not 0xC0). Fallback 0xEC.
+        { let mut l = [0u8;1024];
+          if ioctl(vv.vcpu_fd as u64, KVM_GET_LAPIC, l.as_mut_ptr() as u64) >= 0 {
+              let lvt = u32::from_le_bytes([l[0x320],l[0x321],l[0x322],l[0x323]]);
+              let vec = (lvt & 0xff) as u8;
+              if vec >= 0x20 && vec != 0xFF { TK_VEC = vec; }
+          }
+          }
         // Route the in-kernel IOAPIC RTE2 (GSI2 = ISA IRQ0/PIT) to vector 0xC0 (guest's timer vector),
         // unmasked, level -- so an IRQ_LINE/irqfd on GSI2 is delivered to the LAPIC as a timer tick
         // regardless of APICBASE mode. Then pre-register the GSI2 irqfd.
