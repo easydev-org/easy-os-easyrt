@@ -869,6 +869,11 @@ fn build_boot_pagetables() -> Option<u64> {
 // inherits the irqfd eventfds; writing them makes KVM inject the GSI into the parent's vCPU and
 // wake it from kvm_vcpu_block. This is the host timer that gives a tickless BSD guest its ticks.
 static mut TICKER_STARTED: bool = false;
+// When true, an EINTR from a *blocked* KVM_RUN (vCPU parked in HLT for > ~0.3ms) is taken as an idle
+// tick and the timer vector is injected via KVM_INTERRUPT so a tickless BSD scheduler advances.
+static mut TIMER_INJECT_ON: bool = false;
+pub static mut TIMER_TICK_VEC: u8 = 0x40; // conventional NetBSD/FreeBSD LAPIC clockintr vector
+pub fn enable_timer_inject(vec: u8) { unsafe { TIMER_INJECT_ON = true; TIMER_TICK_VEC = vec; } }
 #[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(
     ".global easyrt_sigalrm_tick", "easyrt_sigalrm_tick:", "ret",
@@ -927,8 +932,18 @@ pub fn run(slot: u64) -> u64 {
         // open an interrupt window; we deliver via KVM_IRQ_LINE below when it opens.
         let krun = v.run;
         if krun.is_null() { return u64::MAX; }
+        let tsc0 = { let lo:u32; let hi:u32; core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)); ((hi as u64)<<32)|lo as u64 };
         if ioctl(v.vcpu_fd as u64, KVM_RUN, 0) < 0 {
-            // EINTR/EAGAIN -> treat as a benign yield.
+            // EINTR: if the run was blocked a while (vCPU parked in HLT, no VM-exit), it's idle -> the
+            // scheduler has no tick. Inject the timer vector via KVM_INTERRUPT (only valid from this,
+            // the vCPU-owning, thread). A short run is a normal exit and needs no injection.
+            let tsc1 = { let lo:u32; let hi:u32; core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)); ((hi as u64)<<32)|lo as u64 };
+            let elapsed = tsc1.wrapping_sub(tsc0);
+            // HOST_TSC_HZ ~ 2.3e9; 0.3ms ~ 690000 cycles. Use a conservative 200000 (~90us).
+            if unsafe { TIMER_INJECT_ON } && elapsed > 200_000 {
+                let arg: u32 = unsafe { TIMER_TICK_VEC } as u32;
+                let _ = ioctl(v.vcpu_fd as u64, KVM_INTERRUPT, &arg as *const u32 as u64);
+            }
             return KVM_EXIT_INTR as u64;
         }
         let reason = core::ptr::read_volatile(krun.add(RUN_EXIT_REASON) as *const u32);
