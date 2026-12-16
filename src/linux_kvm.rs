@@ -324,7 +324,7 @@ pub fn create() -> u64 {
         // the PIT to calibrate before switching to the LAPIC timer; without a ticking timer IRQ it
         // panics "IO-APIC + timer doesn't work".
         let mut pitc = [0u32; 16]; // flags=0, pad
-        let rc_pit = -1i64; let _=(KVM_CREATE_PIT2, pitc.as_mut_ptr()); // userspace i8254 (pit_pic)
+        let rc_pit = ioctl(vm as u64, KVM_CREATE_PIT2, pitc.as_mut_ptr() as u64);
         kdbg(0xEF, (rc_irq as u64) & 0xffff, (rc_pit as u64) & 0xffff);
         let vcpu = ioctl(vm as u64, KVM_CREATE_VCPU, 0);
         if vcpu < 0 { return u64::MAX; }
