@@ -78,7 +78,8 @@ const SYS_RT_SIGACTION: u64         = 13;
 const SYS_SETITIMER: u64            = 38;
 const KVM_GET_LAPIC: u64            = ioc(2, 0x60, 1024); // _IOR struct kvm_lapic_state (1024 bytes)
 const KVM_SIGNAL_MSI: u64           = ioc(1, 0xa5, 32);
-const KVM_INTERRUPT: u64            = 0xAE61; // _IO(KVMIO,0x61): inject a vector directly into the vCPU   // _IOW struct kvm_msi (32 bytes)
+const KVM_INTERRUPT: u64            = 0xAE61;
+const KVM_SET_TSC_KHZ: u64          = 0xAEA2; // _IO(KVMIO,0xA2): pin vCPU TSC rate // _IO(KVMIO,0x61): inject a vector directly into the vCPU   // _IOW struct kvm_msi (32 bytes)
 const SIGALRM: u64                  = 14;
 const ITIMER_REAL: u64              = 0;
 const KVM_GET_XCRS: u64             = ioc(2, 0xa6, 0);    // _IOR (variable)
@@ -305,6 +306,10 @@ fn install_cpuid_policy(kvm_fd: i32, vcpu_fd: i32) {
         }
     }
     let _ = unsafe { ioctl(vcpu_fd as u64, KVM_SET_CPUID2, &buf as *const _ as u64) };
+    // Pin the vCPU TSC rate to the CPUID-reported 2.279 GHz (qemu/ehyp order: AFTER SET_CPUID2). KVM
+    // reads this when priming the TSC-deadline / LAPIC timer; a mismatch makes the guest's calibrated
+    // timer period wrong so the in-kernel LAPIC timer never fires on time (BSD idles in HLT forever).
+    let _ = unsafe { ioctl(vcpu_fd as u64, KVM_SET_TSC_KHZ, 2_279_000) };
 }
 
 /// `VCPU_CREATE`: make a KVM VM + one vCPU. Returns the slot index, or u64::MAX.
@@ -872,7 +877,8 @@ static mut TICKER_STARTED: bool = false;
 // When true, an EINTR from a *blocked* KVM_RUN (vCPU parked in HLT for > ~0.3ms) is taken as an idle
 // tick and the timer vector is injected via KVM_INTERRUPT so a tickless BSD scheduler advances.
 static mut TIMER_INJECT_ON: bool = false;
-pub static mut TIMER_TICK_VEC: u8 = 0x40; // conventional NetBSD/FreeBSD LAPIC clockintr vector
+pub static mut TIMER_TICK_VEC: u8 = 0x40; // (legacy) directly-injected vector; unused now
+pub static mut TIMER_TICK_GSI: u32 = 0;  // ISA timer line GSI to pulse via irqfd (IRQ0 -> GSI0)
 pub fn enable_timer_inject(vec: u8) { unsafe { TIMER_INJECT_ON = true; TIMER_TICK_VEC = vec; } }
 #[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(
@@ -882,18 +888,9 @@ core::arch::global_asm!(
 );
 extern "C" { fn easyrt_sigalrm_tick(); fn easyrt_sig_restorer(); }
 pub fn start_ticker(_slot: u64) {
-    unsafe {
-        if TICKER_STARTED { return; }
-        TICKER_STARTED = true;
-        #[repr(C)] struct KSigaction { handler: u64, flags: u64, restorer: u64, mask: u64 }
-        let act = KSigaction { handler: easyrt_sigalrm_tick as usize as u64, flags: 0x0400_0000,
-            restorer: easyrt_sig_restorer as usize as u64, mask: 0 };
-        let _ = sys6(SYS_RT_SIGACTION, SIGALRM, &act as *const _ as u64, 0, 8, 0, 0);
-        #[repr(C)] struct Timeval { sec: i64, usec: i64 }
-        #[repr(C)] struct Itimerval { interval: Timeval, value: Timeval }
-        let it = Itimerval { interval: Timeval{sec:0,usec:1000}, value: Timeval{sec:0,usec:1000} };
-        let _ = sys6(SYS_SETITIMER, ITIMER_REAL, &it as *const _ as u64, 0, 0, 0, 0);
-    }
+    // No-op: fork()/clone() both return -1 (EPERM) in this freestanding base-linux process, so a
+    // separate ticker context cannot be created here. The timer source is KVM's in-kernel LAPIC
+    // timer, which the guest arms itself now that it learns the LAPIC frequency from CPUID 0x40000010.
 }
 
 pub fn run(slot: u64) -> u64 {
@@ -919,7 +916,8 @@ pub fn run(slot: u64) -> u64 {
             // Only the 64-bit bzImage path wants the Firecracker identity tables. 32-bit PVH enters
             // with paging OFF (EFER.LME=0); forcing CR3/PAE there is wrong.
             if has_lme(v) { if let Some(cr3) = build_boot_pagetables() { s.cr3 = cr3; } }
-            if ioctl(v.vcpu_fd as u64, KVM_SET_SREGS, &mut s as *mut _ as u64) < 0 { return u64::MAX; }
+            let ssr = ioctl(v.vcpu_fd as u64, KVM_SET_SREGS, &mut s as *mut _ as u64);
+            if ssr < 0 { return u64::MAX; }
             {
                 let mut cur = unsafe { core::mem::zeroed::<KvmRegs>() };
                 let _ = ioctl(v.vcpu_fd as u64, KVM_GET_REGS, &mut cur as *mut _ as u64);
@@ -941,8 +939,12 @@ pub fn run(slot: u64) -> u64 {
             let elapsed = tsc1.wrapping_sub(tsc0);
             // HOST_TSC_HZ ~ 2.3e9; 0.3ms ~ 690000 cycles. Use a conservative 200000 (~90us).
             if unsafe { TIMER_INJECT_ON } && elapsed > 200_000 {
-                let arg: u32 = unsafe { TIMER_TICK_VEC } as u32;
-                let _ = ioctl(v.vcpu_fd as u64, KVM_INTERRUPT, &arg as *const u32 as u64);
+                // The vCPU was parked in HLT (idle, no VM-exit for >~90us): the guest has no timer
+                // tick. Pulse the ISA timer line (GSI0/IRQ0) through its irqfd -- the same mechanism
+                // ehyp-kvm's tick thread uses. The guest already programmed IOAPIC0 RTE0 (IRQ0->GSI0,
+                // identity mapping), so this raises the timer interrupt and wakes the scheduler.
+                let gsi = unsafe { TIMER_TICK_GSI };
+                let _ = irq_line(slot, gsi, 1);
             }
             return KVM_EXIT_INTR as u64;
         }
