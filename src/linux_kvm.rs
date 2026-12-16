@@ -70,6 +70,10 @@ const KVM_IRQ_LINE: u64             = ioc(1, 0x61, 8);    // _IOW (u32 irq + u32
 const KVM_SET_MSRS: u64             = ioc(1, 0x89, 0);    // _IOW (variable)
 const KVM_IRQFD: u64                = ioc(1, 0x76, 32);   // _IOW struct kvm_irqfd{fd,gsi,flags,resamplefd,pad[16]}
 const SYS_EVENTFD2: u64             = 290;
+const SYS_RT_SIGACTION: u64         = 13;
+const SYS_SETITIMER: u64            = 38;
+const SIGALRM: u64                  = 14;
+const ITIMER_REAL: u64              = 0;
 const KVM_GET_XCRS: u64             = ioc(2, 0xa6, 0);    // _IOR (variable)
 const KVM_SET_XCRS: u64             = ioc(1, 0xa7, 0);    // _IOW (variable)
 
@@ -798,10 +802,11 @@ pub fn run(slot: u64) -> u64 {
         // open an interrupt window; we deliver via KVM_IRQ_LINE below when it opens.
         let krun = v.run;
         if krun.is_null() { return u64::MAX; }
+        { static mut HB: u64 = 0; unsafe { HB += 1; if HB % 1000 == 0 { kdbg(0xFD, HB, 0x0B); } } } // before
         if ioctl(v.vcpu_fd as u64, KVM_RUN, 0) < 0 {
-            // EINTR/EAGAIN -> treat as a benign yield.
             return KVM_EXIT_INTR as u64;
         }
+        { static mut HA: u64 = 0; unsafe { HA += 1; if HA % 1000 == 0 { kdbg(0xFD, HA, 0xA7); } } } // after
         let reason = core::ptr::read_volatile(krun.add(RUN_EXIT_REASON) as *const u32);
         match reason {
             KVM_EXIT_IO => {
