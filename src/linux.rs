@@ -211,9 +211,14 @@ unsafe fn write_dec(mut v: u64) {
     let mut i = 20usize;
     if v == 0 { i -= 1; buf[i] = b'0'; }
     while v > 0 { i -= 1; buf[i] = b'0' + (v % 10) as u8; v /= 10; }
-    write_fd(1, buf.as_ptr().add(i), (20 - i) as u64);
+    write_fd(2, buf.as_ptr().add(i), (20 - i) as u64); // log channel -> stderr (fd1 is guest serial)
 }
-unsafe fn write_str(s: &[u8]) { write_fd(1, s.as_ptr(), s.len() as u64); }
+/// The guest kernel's SYS_LOG channel. Write it to STDERR (fd 2), NOT fd 1: the guest's real serial
+/// console (COM1 THR) is delivered to fd 1 by the flat-KVM UART model. Interleaving "[mk] syscall#1"
+/// log lines onto fd 1 corrupted the guest's own console output (truncated "Created tmpfs /dev",
+/// "=== NETBSD-UP ==="), making it impossible to see rc progress. Keeping log on fd 2 makes fd 1 a
+/// clean serial console.
+unsafe fn write_str(s: &[u8]) { write_fd(2, s.as_ptr(), s.len() as u64); }
 /// Atomic debug line: one write(2) of a compact 3-field record (no interleaving).
 pub unsafe fn dbg(tag: u64, a: u64, b: u64) {
     let mut buf = [0u8; 64];
@@ -227,7 +232,7 @@ pub unsafe fn dbg(tag: u64, a: u64, b: u64) {
     put_str(&mut buf, &mut n, b" ");
     put_dec(&mut buf, &mut n, b);
     put_str(&mut buf, &mut n, b"\n");
-    write_fd(1, buf.as_ptr(), n as u64);
+    write_fd(2, buf.as_ptr(), n as u64); // debug/log channel -> stderr, keep fd1 for guest serial
 }
 fn put_str(buf: &mut [u8; 64], n: &mut usize, sl: &[u8]) {
     for &c in sl { if *n < 63 { buf[*n] = c; *n += 1; } }
