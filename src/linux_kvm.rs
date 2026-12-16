@@ -990,6 +990,15 @@ extern "C" fn tk_msi_entry(_arg: u64) -> ! {
         // right after can be dropped before the IOAPIC relays it. Toggle off then on each ms so a
         // pending edge isn't lost either: assert high, and let it stay asserted (idempotent).
         let mut msi = [0u32; 8];
+        // TRACE-PROVEN (ftrace kvm_msi_set_irq/kvm_apicv_accept_irq/kvm_vcpu_wakeup on the pod):
+        // this SIGNAL_MSI(0xFEE00000,0xC0) IS delivered -- kvm_apicv_accept_irq accepts vec 0xC0 and
+        // kvm_vcpu_wakeup fires every tick (wait time ~10ms). So MSI delivery is NOT the blocker.
+        // The real gap: the working ehyp guest gets a HARDWARE LAPIC-timer expiry (trace shows
+        // kvm_apic_accept_irq vec 0xF0 from CPU0/KVM = its own LVT), whereas our NetBSD's in-kernel
+        // LAPIC timer does not self-fire (no timer vec in trace); our software-injected 0xC0 is
+        // accepted but the guest does not treat it as its clockintr (wrong vector vs its IDT/timer
+        // setup), so no scheduling progress. Next: make the guest LAPIC timer itself fire (TSC-deadline
+        // path / correct LVT) rather than injecting a software vector.
         msi[0] = 0xFEE0_0000; msi[1] = 0; msi[2] = 0xC0; // guest LAPIC timer vector
         let fd = unsafe { TK_VMFD };
         unsafe { let _ = ioctl(fd as u64, KVM_SIGNAL_MSI, msi.as_mut_ptr() as u64); }
