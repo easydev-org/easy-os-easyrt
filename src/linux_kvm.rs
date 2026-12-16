@@ -322,7 +322,7 @@ pub fn create() -> u64 {
         // the PIT to calibrate before switching to the LAPIC timer; without a ticking timer IRQ it
         // panics "IO-APIC + timer doesn't work".
         let mut pitc = [0u32; 16]; // flags=0, pad
-        let rc_pit = ioctl(vm as u64, KVM_CREATE_PIT2, pitc.as_mut_ptr() as u64);
+        let rc_pit = -1i64; let _=(KVM_CREATE_PIT2, pitc.as_mut_ptr()); // userspace i8254 (pit_pic)
         kdbg(0xEF, (rc_irq as u64) & 0xffff, (rc_pit as u64) & 0xffff);
         let vcpu = ioctl(vm as u64, KVM_CREATE_VCPU, 0);
         if vcpu < 0 { return u64::MAX; }
@@ -437,6 +437,34 @@ pub fn ensure_irqfd(slot: u64, gsi: u32) -> i32 {
         let mut j = 0usize;
         while j < 4 { if IRQFD_FD[j] < 0 { IRQFD_KEY[j] = key; IRQFD_FD[j] = fd as i32; return fd as i32; } j += 1; }
         -1
+    }
+}
+
+/// Post `vector` to the BSP LAPIC via KVM_SIGNAL_MSI (0xFEE00000). Used to deliver a userspace
+/// i8254/PIC timer tick directly to the guest's LAPIC (bypasses IOAPIC routing), matching uVMM.
+pub fn signal_msi(slot: u64, vector: u8) -> u64 {
+    unsafe {
+        let v = match VCPUS.get(slot as usize) { Some(v) if v.used => v, _ => return u64::MAX };
+        let mut msi = [0u32; 8];
+        let addr: u64 = 0xFEE0_0000;
+        msi[0] = (addr & 0xffff_ffff) as u32;
+        msi[1] = (addr >> 32) as u32;
+        msi[2] = vector as u32;
+        let _ = ioctl(v.vm_fd as u64, KVM_SIGNAL_MSI, msi.as_mut_ptr() as u64);
+        0
+    }
+}
+
+/// Diagnostic: return (IOAPIC RTE2 low32, PIC master IMR) for slot 0.
+pub fn dump_rte2(slot: u64) -> (u64, u64) {
+    unsafe {
+        let v = match VCPUS.get(slot as usize) { Some(v) if v.used => v, _ => return (0xFFFFFFFF,0xFFFFFFFF) };
+        let mut io = [0u8; 520]; io[0] = 2;
+        let _ = ioctl(v.vm_fd as u64, ioc(3, 0x62, 520), io.as_mut_ptr() as u64);
+        let b = 24 + 2*2; let lo = u32::from_le_bytes([io[b],io[b+1],io[b+2],io[b+3]]) as u64;
+        let mut pic = [0u8; 520]; pic[0] = 0;
+        let _ = ioctl(v.vm_fd as u64, ioc(3, 0x62, 520), pic.as_mut_ptr() as u64);
+        (lo, (pic[10] as u64) | ((pic[11] as u64) << 8))
     }
 }
 
@@ -828,6 +856,7 @@ pub fn start_ticker(slot: u64) {
             let ts: [i64; 2] = [0, 1_000_000];
             sys6(SYS_NANOSLEEP, ts.as_ptr() as u64, 0, 0, 0, 0, 0);
             let one: u64 = 1;
+            let _ = signal_msi(slot, 0x20); // direct LAPIC vector 0x20 (PIC IRQ0 / attimer)
             if fd0 >= 0 { sys6(1, fd0 as u64, (&one as *const u64) as u64, 8, 0, 0, 0); }
             if fd2 >= 0 { sys6(1, fd2 as u64, (&one as *const u64) as u64, 8, 0, 0, 0); }
         }
