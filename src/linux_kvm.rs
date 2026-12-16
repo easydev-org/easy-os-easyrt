@@ -1134,6 +1134,12 @@ pub fn run(slot: u64) -> u64 {
                 let u = krun.add(RUN_UNION);
                 let idx = core::ptr::read_unaligned(u.add(12) as *const u32);
                 let data = core::ptr::read_unaligned(u.add(4) as *const u64);
+                // Force xAPIC: the guest kernel writes MSR_IA32_APICBASE (0x1b) with the x2APIC-enable
+                // bit (bit10) set during early boot, which switches its in-kernel LAPIC to x2APIC mode;
+                // in that mode KVM_SIGNAL_MSI/IOAPIC delivery does not land in the guest LAPIC on this
+                // host (IRR/ISR stay 0) and the HLTed scheduler never wakes. Strip bit10 so the guest's
+                // LAPIC stays xAPIC (0xfee00900), matching the working ehyp guest.
+                let data = if idx == 0x1b { data & !(1u64 << 10) } else { data };
                 if kvm_set_msr(v.vcpu_fd as u64, idx, data) {
                     return 1;
                 }
