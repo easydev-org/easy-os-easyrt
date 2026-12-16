@@ -76,7 +76,8 @@ const SYS_NANOSLEEP: u64            = 35;
 const SYS_FORK: u64                 = 57;
 const SYS_RT_SIGACTION: u64         = 13;
 const SYS_SETITIMER: u64            = 38;
-const KVM_GET_LAPIC: u64            = ioc(2, 0x60, 1024); // _IOR struct kvm_lapic_state (1024 bytes)
+const KVM_GET_LAPIC: u64            = ioc(2, 0x8e, 1024); // _IOR(0xAE,0x8e,1024) kvm_lapic_state (verified vs ehyp: 0x8400ae8e)
+const KVM_SET_LAPIC: u64            = ioc(1, 0x8f, 1024); // _IOW(0xAE,0x8f,1024) (verified vs ehyp: 0x4400ae8f)
 const KVM_SIGNAL_MSI: u64           = ioc(1, 0xa5, 32);
 const KVM_INTERRUPT: u64            = 0xAE61;
 const KVM_SET_TSC_KHZ: u64          = 0xAEA2; // _IO(KVMIO,0xA2): pin vCPU TSC rate // _IO(KVMIO,0x61): inject a vector directly into the vCPU   // _IOW struct kvm_msi (32 bytes)
@@ -489,6 +490,24 @@ pub fn dump_state(slot: u64) -> (u64, [u32;3]) {
     }
 }
 
+pub fn dump_lapic(slot: u64) -> (u64, u64) {
+    unsafe { let v = match VCPUS.get(slot as usize) { Some(v) if v.used => v, _ => return (0,0) };
+        let mut l=[0u8;1024];
+        if ioctl(v.vcpu_fd as u64, KVM_GET_LAPIC, l.as_mut_ptr() as u64) < 0 { return (0xDEAD,0); }
+        let g=|o:usize| u32::from_le_bytes([l[o],l[o+1],l[o+2],l[o+3]]) as u64;
+        // return (SVR | LVT_TMR<<32, INIT | CUR<<32)
+        (g(0xF0) | (g(0x320)<<32), g(0x380) | (g(0x390)<<32)) }
+}
+
+pub fn dump_irr(slot: u64) -> (u64, u64) {
+    unsafe { let v = match VCPUS.get(slot as usize) { Some(v) if v.used => v, _ => return (0xDEAD,0) };
+        let mut l=[0u8;1024];
+        if ioctl(v.vcpu_fd as u64, KVM_GET_LAPIC, l.as_mut_ptr() as u64) < 0 { return (0xDEAD,0); }
+        let g=|o:usize| u32::from_le_bytes([l[o],l[o+1],l[o+2],l[o+3]]) as u64;
+        // ISR word for vector 0xC0: ISR at 0x100 + (0xC0/32)*16 = 0x100+0x60=0x160, bit 0xC0%32=0
+        (g(0x160) /*ISR vec C0*/, g(0x260) /*IRR vec C0*/) }
+}
+
 pub fn dump_rte2(slot: u64) -> (u64, u64) {
     unsafe {
         let v = match VCPUS.get(slot as usize) { Some(v) if v.used => v, _ => return (0xFFFFFFFF,0xFFFFFFFF) };
@@ -874,6 +893,8 @@ fn build_boot_pagetables() -> Option<u64> {
 // inherits the irqfd eventfds; writing them makes KVM inject the GSI into the parent's vCPU and
 // wake it from kvm_vcpu_block. This is the host timer that gives a tickless BSD guest its ticks.
 static mut TICKER_STARTED: bool = false;
+pub static mut LAPIC_INIT_ENABLE: bool = false; // set by VMM only for NetBSD (its LAPIC needs SVR enabled)
+pub fn set_lapic_init(on: bool) { unsafe { LAPIC_INIT_ENABLE = on; } }
 // When true, an EINTR from a *blocked* KVM_RUN (vCPU parked in HLT for > ~0.3ms) is taken as an idle
 // tick and the timer vector is injected via KVM_INTERRUPT so a tickless BSD scheduler advances.
 static mut TIMER_INJECT_ON: bool = false;
@@ -887,10 +908,37 @@ core::arch::global_asm!(
     "mov rax, 15", "syscall",
 );
 extern "C" { fn easyrt_sigalrm_tick(); fn easyrt_sig_restorer(); }
-pub fn start_ticker(_slot: u64) {
-    // No-op: fork()/clone() both return -1 (EPERM) in this freestanding base-linux process, so a
-    // separate ticker context cannot be created here. The timer source is KVM's in-kernel LAPIC
-    // timer, which the guest arms itself now that it learns the LAPIC frequency from CPUID 0x40000010.
+static mut TK_STACK: [u8; 128*1024] = [0; 128*1024];
+static mut TK_VMFD: i32 = -1;
+extern "C" fn tk_msi_entry(_arg: u64) -> ! {
+    let mut msi = [0u32; 8];
+    let addr: u64 = 0xFEE0_0000;
+    msi[0] = (addr & 0xffff_ffff) as u32;
+    msi[1] = (addr >> 32) as u32;
+    msi[2] = 0xC0; // NetBSD LAPIC timer vector (measured LVT_TMR=0x200C0)
+    loop {
+        let ts: [i64; 2] = [0, 1_000_000];
+        unsafe { sys6(SYS_NANOSLEEP, ts.as_ptr() as u64, 0, 0, 0, 0, 0); }
+        let fd = unsafe { TK_VMFD };
+        unsafe { let _ = ioctl(fd as u64, KVM_SIGNAL_MSI, msi.as_mut_ptr() as u64); }
+    }
+}
+pub fn start_ticker(slot: u64) {
+    unsafe {
+        if TICKER_STARTED { return; }
+        TICKER_STARTED = true;
+        let vm_fd = match VCPUS.get(slot as usize) { Some(v) if v.used => v.vm_fd, _ => return };
+        TK_VMFD = vm_fd;
+        // Same-process thread (raw clone) posting KVM_SIGNAL_MSI(0xFEE00000,0xC0) every ~1ms while the
+        // main thread stays in KVM_RUN -- the ehyp-kvm tick mechanism. Same-process so the VM ioctl is
+        // valid (a forked child gets -EIO). A SIGALRM interrupting KVM_RUN corrupts guest state; a
+        // separate thread does not.
+        let stack_top = TK_STACK.as_mut_ptr().add(TK_STACK.len()) as u64 & !0xf;
+        let flags: u64 = 0x100 | 0x200 | 0x400 | 0x800 | 0x10000 | 0x40000;
+        let r = sys6(SYS_CLONE, flags, stack_top, 0, 0, 0, 0);
+        let _ = r;
+        if r == 0 { tk_msi_entry(0); }
+    }
 }
 
 pub fn run(slot: u64) -> u64 {
@@ -923,6 +971,23 @@ pub fn run(slot: u64) -> u64 {
                 let _ = ioctl(v.vcpu_fd as u64, KVM_GET_REGS, &mut cur as *mut _ as u64);
                 let mut r = load_guest_regs(v, cur);
                 if ioctl(v.vcpu_fd as u64, KVM_SET_REGS, &mut r as *mut _ as u64) < 0 { return u64::MAX; }
+            }
+            if unsafe { LAPIC_INIT_ENABLE } {
+            // LAPIC init AFTER SET_SREGS/SET_REGS (Cloud Hypervisor / ehyp ordering). MEASURED from a
+            // KVM_SET_LAPIC trace of the working ehyp: SVR=0xFF (LAPIC software-enabled, spurious vec
+            // 0xFF), LINT0=0x700 (ExtINT), LINT1=0x10400 (NMI+mask). WITHOUT SVR bit8 the LAPIC ignores
+            // every interrupt (incl. our KVM_SIGNAL_MSI tick and the in-kernel timer), so a HLTed vCPU
+            // never wakes. Set exactly these so the guest's LAPIC is enabled and deliverable.
+            { let mut l = [0u8; 1024];
+              if ioctl(v.vcpu_fd as u64, KVM_GET_LAPIC, l.as_mut_ptr() as u64) >= 0 {
+                  let put = |l: &mut [u8;1024], o: usize, val: u32| l[o..o+4].copy_from_slice(&val.to_le_bytes());
+                  put(&mut l, 0xF0, 0x1FF);   // SVR: enabled (bit8) | spurious vector 0xFF
+                  put(&mut l, 0x350, 0x700);  // LVT LINT0: ExtINT
+                  put(&mut l, 0x360, 0x10400);// LVT LINT1: NMI (bit16 mask)
+                  let sr = ioctl(v.vcpu_fd as u64, KVM_SET_LAPIC, l.as_ptr() as u64);
+                  let _ = sr;
+              }
+            }
             }
             v.started = true;
         }
