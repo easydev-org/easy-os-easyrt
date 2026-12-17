@@ -28,6 +28,9 @@ use core::arch::asm;
 
 // ---- Linux syscall numbers, per architecture (SYS_* names kept for all callers)
 // x86_64 and arm64 (asm-generic) use DIFFERENT numbers for the same calls.
+#[cfg(not(target_arch = "x86_64"))]
+compile_error!("build the base-linux backend for x86_64 (the only arch with the trap monitor)");
+
 #[cfg(target_arch = "x86_64")]
 mod sysnr {
     pub const SYS_READ: u64 = 0; pub const SYS_WRITE: u64 = 1; pub const SYS_OPENAT: u64 = 257;
@@ -45,6 +48,16 @@ mod sysnr {
     pub const SYS_MEMFD_CREATE: u64 = 319;
     pub const SYS_CLOCK_GETTIME: u64 = 228;
     pub const SYS_AT_EMPTY_PATH: u64 = 0x1000;
+    pub const SYS_MPROTECT: u64 = 10;
+    pub const SYS_RT_SIGACTION: u64 = 13;
+    pub const SYS_RT_SIGRETURN: u64 = 15;
+    pub const SYS_SIGALTSTACK: u64 = 131;
+    pub const SYS_SECCOMP: u64 = 317;
+    pub const SYS_PRCTL: u64 = 157;
+    pub const SYS_ARCH_PRCTL: u64 = 158;
+    pub const SYS_FUTEX: u64 = 202;
+    pub const SYS_EXIT: u64 = 60;
+    pub const SYS_GETPPID: u64 = 110;
 }
 #[cfg(target_arch = "aarch64")]
 mod sysnr {
@@ -205,6 +218,10 @@ unsafe fn sc6(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i64 {
             lateout("rcx") _, lateout("r11") _,
             options(nostack),
         );
+        // The kernel may write through pointer arguments (read, clock_gettime,
+        // getrandom, ...); without a memory clobber LLVM may assume the buffers
+        // are unchanged across the asm and fold loads to constants/zero.
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
         r
     }
     #[cfg(target_arch = "aarch64")]
@@ -280,12 +297,14 @@ unsafe fn poll_readable(fd: u64, timeout_ms: i64) -> bool {
 // We keep a slot->object map so `create_*` returns a slot and `*_objid*` returns
 // the fd, preserving the kernel-shaped API exactly.
 
-const MAX_OBJ: usize = 512;
+const MAX_OBJ: usize = 8192;
 const K_FREE: u64 = 0;
 const K_ENDPOINT: u64 = 1; // a: fd (the "object id" side used by send/recv)
 const K_PAGE: u64 = 2;     // a: memfd, len: bytes
 const K_REGION: u64 = 3;   // a: mapped VA, len: bytes
 const K_NOTIF: u64 = 4;    // a: eventfd
+const K_FRAME: u64 = 6;    // a: memfd (one 4 KiB page), len: 4096
+const K_VSPACE: u64 = 7;   // a: vspace id
 
 #[derive(Clone, Copy)]
 struct Obj { kind: u64, a: u64, len: u64 }
@@ -376,6 +395,9 @@ unsafe fn obj_alloc(kind: u64, a: u64, len: u64) -> Option<usize> {
         i += 1;
     }
     None
+}
+unsafe fn obj_free(slot: usize) {
+    if slot < MAX_OBJ { OBJ[slot].kind = K_FREE; OBJ[slot].a = 0; OBJ[slot].len = 0; }
 }
 unsafe fn obj_get(slot: u64) -> Option<Obj> {
     let s = slot as usize;
@@ -550,6 +572,21 @@ unsafe fn op(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
                     None => { sc1(SYS_CLOSE, fd as u64); u64::MAX }
                 }
             }
+            6 => {
+                // Frame: a 4 KiB slice of the shared backing memfd.
+                let slot = match v2::frame_create() { Some(s) => s, None => return u64::MAX };
+                match obj_alloc(K_FRAME, slot as u64, 4096) {
+                    Some(s) => s as u64,
+                    None => u64::MAX,
+                }
+            }
+            7 => {
+                let vs = match v2::vspace_create() { Some(v) => v, None => return u64::MAX };
+                match obj_alloc(K_VSPACE, vs as u64, 0) {
+                    Some(s) => s as u64,
+                    None => u64::MAX,
+                }
+            }
             _ => u64::MAX,
         },
 
@@ -602,6 +639,35 @@ unsafe fn op(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
             u64::MAX
         }
         L::CAP_OBJID => obj_get(a).map(|o| o.a).unwrap_or(u64::MAX),
+        L::OBJ_DESTROY => {
+            // Destroy by objid: find the object whose identity matches.
+            let mut found = false;
+            let mut kind = 0u64;
+            let mut slot = 0usize;
+            let mut i = 0usize;
+            while i < MAX_OBJ {
+                if OBJ[i].kind != K_FREE && match OBJ[i].kind {
+                    K_ENDPOINT | K_NOTIF => OBJ[i].a == a,
+                    _ => i as u64 == a,
+                } {
+                    kind = OBJ[i].kind; slot = i; found = true; break;
+                }
+                i += 1;
+            }
+            if !found { return 0; }
+            match kind {
+                K_FRAME => {
+                    if let Some(o) = obj_get(slot as u64) { v2::frame_destroy(o.a as usize); }
+                    obj_free(slot);
+                }
+                K_VSPACE => {
+                    if let Some(o) = obj_get(slot as u64) { v2::vspace_destroy(o.a as usize); }
+                    obj_free(slot);
+                }
+                _ => { obj_free(slot); }
+            }
+            1
+        }
         L::CAP_LAST => {
             // The object slot that received a capability with the last RECV/RECVV,
             // or -1 if none. Set by recv_capture() when an SCM_RIGHTS fd arrived.
@@ -839,6 +905,7 @@ unsafe fn op(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
 
         // ---- notifications: eventfd ----
         L::NOTIFY | L::NOTIFY_TRY => {
+            if n == L::NOTIFY_TRY && unsafe { v2::V2_ACTIVE } { return v2::notify_try(); }
             let o = match obj_get(a) { Some(o) => o, None => return u64::MAX };
             if o.kind != K_NOTIF { return u64::MAX; }
             unsafe { if sup_pending_fault() { return 1; } }
@@ -846,6 +913,7 @@ unsafe fn op(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
             write_fd(o.a, v.as_ptr() as *const u8, 8); 0
         }
         L::WAIT_NOTIFY => {
+            if unsafe { v2::V2_ACTIVE } { return v2::wait_notify(); }
             let o = match obj_get(a) { Some(o) => o, None => return 0 };
             if o.kind != K_NOTIF { return 0; }
             let mut v = [0u64; 1];
@@ -888,16 +956,41 @@ unsafe fn invoke(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
             M::TCB_SPAWN => op(L::SPAWN, a1, a2, 0, 0, 0),
             M::TCB_TASK_CREATE => u64::MAX,
             M::TCB_SPAWN_SUSPEND => op(L::SPAWN_SUSPEND, a1, a2, 0, 0, 0),
-            M::TCB_TASK_START => op(L::TASK_START, a1, 0, 0, 0, 0),
-            M::TCB_TASK_ALIVE => op(L::TASK_ALIVE, a1, 0, 0, 0, 0),
-            M::TCB_TASK_STATE => op(L::TASK_STATE, a1, 0, 0, 0, 0),
-            M::TCB_TASK_KILL => op(L::TASK_KILL, a1, 0, 0, 0, 0),
+            M::TCB_TASK_START => if v2::V2_ACTIVE { if v2::start_task(a1 as usize) { 1 } else { 0 } } else { op(L::TASK_START, a1, 0, 0, 0, 0) },
+            M::TCB_TASK_ALIVE => if v2::V2_ACTIVE { if v2::task_state(a1 as usize) != 3 && v2::task_state(a1 as usize) != 0 { 1 } else { 0 } } else { op(L::TASK_ALIVE, a1, 0, 0, 0, 0) },
+            M::TCB_TASK_STATE => if v2::V2_ACTIVE { v2::task_state(a1 as usize) as u64 } else { op(L::TASK_STATE, a1, 0, 0, 0, 0) },
+            M::TCB_TASK_KILL => if v2::V2_ACTIVE { if v2::task_kill(a1 as usize) { 1 } else { u64::MAX } } else { op(L::TASK_KILL, a1, 0, 0, 0, 0) },
             M::TCB_TASK_RESUME => op(L::TASK_RESUME, a1, 0, 0, 0, 0),
             M::TCB_SET_SUPERVISOR => op(L::SET_SUPERVISOR, a1, a2, 0, 0, 0),
             M::TCB_FAULT_INFO => u64::MAX,
             M::TCB_MAP_INTO => u64::MAX,
-            M::TCB_CREATE | M::TCB_SET_TRAP_FRAME | M::TCB_SET_HANDLER
-            | M::TCB_SET_TLS | M::TCB_RESUME | M::TCB_SET_SPACE => u64::MAX,
+            M::TCB_CREATE => {
+                // a1 is a VSpace capability slot; resolve it to its vspace id.
+                let vspace = match obj_get(a1) { Some(o) if o.kind == K_VSPACE => o.a as usize, _ => return u64::MAX };
+                match v2::tcb_create(vspace, a2, a3, a4) { Some(t) => t as u64, None => u64::MAX }
+            }
+            M::TCB_SET_TRAP_FRAME => {
+                if a2 == u64::MAX { u64::MAX }
+                else {
+                    // a2 is a Frame capability slot; resolve to the frame's
+                    // backing index (obj value) stored in the object table.
+                    match obj_get(a2) {
+                        Some(o) if o.kind == K_FRAME => {
+                            if v2::tcb_set_trap_frame(a1 as usize, o.a as usize) { 0 } else { u64::MAX }
+                        }
+                        _ => u64::MAX,
+                    }
+                }
+            }
+            M::TCB_SET_HANDLER => if v2::tcb_set_handler(a1 as usize, a2 as usize) { 0 } else { u64::MAX },
+            M::TCB_SET_TLS => if v2::tcb_set_tls(a1 as usize, a2) { 0 } else { u64::MAX },
+            M::TCB_RESUME => if v2::resume_task(a1 as usize) { 1 } else { 0 },
+            M::TCB_SET_SPACE => {
+                let vspace = match obj_get(a2) { Some(o) if o.kind == K_VSPACE => o.a as usize, _ => return u64::MAX };
+                if v2::tcb_set_space(a1 as usize, vspace) { 0 } else { u64::MAX }
+            }
+            M::TCB_GET_TLS => v2::tcb_get_tls(a1 as usize).unwrap_or(u64::MAX),
+            M::TCB_READ_REGS | M::TCB_WRITE_REGS => u64::MAX,
             M::TCB_SET_PRIORITY => op(L::SET_PRIORITY, a1, a2, 0, 0, 0),
             M::TCB_SET_SCHED_CONTEXT => u64::MAX,
             M::TCB_TICKS_RUN => op(L::TICKS_RUN, a1, 0, 0, 0, 0),
@@ -926,9 +1019,755 @@ unsafe fn invoke(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         (K_PAGE, M::PAGE_MAP) => op(L::SHARED_MAP, slot, a1, a2, a3, 0),
         (K_PAGE, M::PAGE_PHYS) => op(L::SHARED_PHYS, slot, a1, a2, a3, 0),
         (K_NOTIF, M::NOTIF_BIND_IRQ) => op(L::IRQ_BIND, slot, a1, a2, a3, 0),
+        (K_FRAME, M::FRAME_MAP) => match obj_get(slot as u64) {
+            Some(o) => v2::frame_view(o.a as usize), None => u64::MAX,
+        },
+        (K_FRAME, M::FRAME_UNMAP) => 0,
+        (K_VSPACE, M::VSPACE_MAP) => {
+            let vs = match obj_get(slot as u64) { Some(o) => o.a as usize, None => return u64::MAX };
+            let fr = match obj_get(a1) { Some(o) if o.kind == K_FRAME => o.a as usize, _ => return u64::MAX };
+            if v2::vspace_map(vs, fr, a2, a3 as u8) { 0 } else { u64::MAX }
+        }
+        (K_VSPACE, M::VSPACE_UNMAP) => {
+            let vs = match obj_get(slot as u64) { Some(o) => o.a as usize, None => return 0 };
+            if v2::vspace_unmap(vs, a1) { 1 } else { 0 }
+        }
+        (K_VSPACE, M::VSPACE_PROTECT) => {
+            let vs = match obj_get(slot as u64) { Some(o) => o.a as usize, None => return 0 };
+            if v2::vspace_protect(vs, a1, a2 as u8) { 1 } else { 0 }
+        }
+        (K_VSPACE, M::VSPACE_UNMAP_FRAME) => {
+            let vs = match obj_get(slot as u64) { Some(o) => o.a as usize, None => return 0 };
+            let fr = match obj_get(a1) { Some(o) if o.kind == K_FRAME => o.a as usize, _ => return 0 };
+            v2::vspace_unmap_frame(vs, fr)
+        }
         // Device caps are the fake virtio-mmio slot 2 (not in the OBJ table).
         (_, M::DEVICE_MAP) if slot == 2 => op(L::DEVICE_MAP, slot, a1, a2, a3, 0),
         _ => u64::MAX,
+    }
+}
+
+
+// ============================================================================
+// ABI v2 mechanism emulation (x86_64 base-linux)
+// ============================================================================
+//
+// Implements the microkernel mechanism primitives that a no_std v2 server
+// (linuxserver) uses, on top of plain Linux primitives:
+//   * Frames are offsets into one shared backing memfd (256 MiB); the server
+//     maps the whole backing once, so gread/gwrite of guest pages is just a
+//     host memory access.
+//   * VSpaces are per-guest-process mapping tables. Guest tasks are ordinary
+//     Linux processes forked from the server; each one installs its VSpace
+//     mappings with MAP_SHARED|MAP_FIXED on the inherited backing fd and runs
+//     the guest ELF.
+//   * Guest syscalls are trapped IN-PROCESS with Syscall User Dispatch
+//     (PR_SET_SYSCALL_USER_DISPATCH) + a SIGSYS handler on an alternate stack.
+//     No ptrace anywhere. The handler writes the guest registers into the
+//     task's shared trap-frame page, parks the task on a futex, and the
+//     server (different process) handles the syscall and wakes it.
+//   * Guest page faults arrive as SIGSEGV; the handler parks the task on the
+//     trap-frame page so the server can lazily populate the page and push
+//     mapping commands back through a shared command buffer.
+//
+// Layout in the backing memfd (page granularity):
+//   frame 0        : event counter page (futex word used to wake the server)
+//   frames 1..=128 : shared command buffer (16384 entries x 32 bytes)
+//   frames 129..   : Frame objects handed out by OBJ_CREATE(Frame)
+
+#[cfg(target_arch = "x86_64")]
+mod v2 {
+    use core::sync::atomic::{AtomicU32, Ordering};
+
+    const FRAME_SIZE: u64 = 4096;
+    const BACKING_FRAMES: u64 = 65536; // 256 MiB
+    const RESERVED_FRAMES: u64 = 129;  // 0 event, 1..=128 commands
+    const CMD_CAP: usize = 16384;
+    const CMD_FRAME_OFF: u64 = 1 * FRAME_SIZE;
+
+    // Fixed monitor addresses (outside the guest's ranges: guest images are at
+    // >= 0x8000_0000 and libraries/mmap at >= 0x6000_0000_0000).
+    const MON_EVENT_VA: u64 = 0x0000_0010_0000_0000;
+    const MON_SCRATCH_VA: u64 = 0x0000_0010_0001_0000;
+    const MON_ALT_VA: u64 = 0x0000_0010_0020_0000;
+    const MON_ALT_SIZE: u64 = 0x10000;
+    const MON_TF_VA: u64 = 0x0000_0010_0030_0000;
+
+    // Trap-frame page word indices (must match the kernel's TrapFrame layout).
+    const W_RAX: usize = 14;
+    const W_RBX: usize = 13;
+    const W_RCX: usize = 12;
+    const W_RDX: usize = 11;
+    const W_RSI: usize = 10;
+    const W_RDI: usize = 9;
+    const W_RBP: usize = 8;
+    const W_R8: usize = 7;
+    const W_R9: usize = 6;
+    const W_R10: usize = 5;
+    const W_R11: usize = 4;
+    const W_R12: usize = 3;
+    const W_R13: usize = 2;
+    const W_R14: usize = 1;
+    const W_R15: usize = 0;
+    const W_RIP: usize = 17;
+    const W_RFLAGS: usize = 19;
+    const W_RSP: usize = 20;
+    const W_EVENT: usize = 48;
+    const W_FAULT_ADDR: usize = 49;
+    const W_FAULT_ERR: usize = 50;
+    const W_FAULT_PC: usize = 51;
+    const W_STATE: usize = 52;   // 0 running, 1 parked, 2 resumed, 3 dead
+    const W_CMDS: usize = 54;    // number of pending commands in scratch
+    const W_RESTART: usize = 55; // 1 => jump to W_RIP/W_RSP on resume (exec)
+
+    // sigcontext gregs indices (x86_64)
+    const G_R8: usize = 0;
+    const G_R9: usize = 1;
+    const G_R10: usize = 2;
+    const G_R11: usize = 3;
+    const G_R12: usize = 4;
+    const G_R13: usize = 5;
+    const G_R14: usize = 6;
+    const G_R15: usize = 7;
+    const G_RDI: usize = 8;
+    const G_RSI: usize = 9;
+    const G_RBP: usize = 10;
+    const G_RBX: usize = 11;
+    const G_RDX: usize = 12;
+    const G_RAX: usize = 13;
+    const G_RCX: usize = 14;
+    const G_RSP: usize = 15;
+    const G_RIP: usize = 16;
+    const G_EFL: usize = 17;
+    const G_ERR: usize = 19;
+
+    // Command ops in the shared scratch buffer.
+    pub const CMD_MAP: u64 = 1;
+    pub const CMD_UNMAP: u64 = 2;
+    pub const CMD_PROTECT: u64 = 3;
+    pub const CMD_SET_TLS: u64 = 4;
+
+    pub const MAX_TASKS: usize = 64;
+    const MAX_VSPACES: usize = 32;
+    const MAX_VMAPS: usize = 32768;
+
+    #[derive(Clone, Copy)]
+    pub struct TaskEnt {
+        pub used: bool,
+        pub vspace: usize,
+        pub tf_slot: usize,
+        pub entry: u64,
+        pub rsp: u64,
+        pub tls: u64,
+        pub handler: usize,
+        pub pid: i64,
+        pub started: bool,
+    }
+    const EMPTY_TASK: TaskEnt = TaskEnt {
+        used: false, vspace: 0, tf_slot: 0, entry: 0, rsp: 0, tls: 0,
+        handler: 0, pid: 0, started: false,
+    };
+    static mut TASKS: [TaskEnt; MAX_TASKS] = [EMPTY_TASK; MAX_TASKS];
+    static mut VSPACES: [bool; MAX_VSPACES] = [false; MAX_VSPACES];
+    static mut VSPACE_NEXT: usize = 1;
+
+    #[derive(Clone, Copy)]
+    struct MapEnt { vspace: u16, used: bool, va: u64, frame: u32, rights: u8 }
+    const EMPTY_MAP: MapEnt = MapEnt { vspace: 0, used: false, va: 0, frame: 0, rights: 0 };
+    static mut VMAPS: [MapEnt; MAX_VMAPS] = [EMPTY_MAP; MAX_VMAPS];
+
+    static mut BACKING_FD: i64 = -1;
+    static mut BACKING_BASE: u64 = 0;
+    static mut FRAME_NEXT: u64 = RESERVED_FRAMES;
+    pub static mut V2_ACTIVE: bool = false;
+    static mut SELECTOR: u8 = 0;
+    static mut MON_READY: bool = false;
+
+    extern "C" {
+        fn easy_enter_frame(frame: *const u64) -> !;
+        fn easy_sigreturn_trampoline();
+    }
+
+    core::arch::global_asm!(
+        ".global easy_sigreturn_trampoline",
+        "easy_sigreturn_trampoline:",
+        "mov rax, 15",
+        "syscall",
+        ".global easy_enter_frame",
+        "easy_enter_frame:",
+        // rdi = pointer to TrapFrame words (GPRs at 0..15, rip@17, rflags@19, rsp@20)
+        "mov rsi, rdi",
+        "mov rsp, [rsi + 20*8]",
+        "push qword ptr [rsi + 17*8]",
+        "push qword ptr [rsi + 19*8]",
+        "popfq",
+        "mov r15, [rsi + 0*8]",
+        "mov r14, [rsi + 1*8]",
+        "mov r13, [rsi + 2*8]",
+        "mov r12, [rsi + 3*8]",
+        "mov r11, [rsi + 4*8]",
+        "mov r10, [rsi + 5*8]",
+        "mov r9,  [rsi + 6*8]",
+        "mov r8,  [rsi + 7*8]",
+        "mov rbp, [rsi + 8*8]",
+        "mov rdi, [rsi + 9*8]",
+        "mov rdx, [rsi + 11*8]",
+        "mov rcx, [rsi + 12*8]",
+        "mov rbx, [rsi + 13*8]",
+        "mov rax, [rsi + 14*8]",
+        "mov rsi, [rsi + 10*8]",
+        "ret",
+    );
+
+    #[inline]
+    unsafe fn sc6(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i64 {
+        let r: i64;
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") n => r,
+            in("rdi") a, in("rsi") b, in("rdx") c,
+            in("r10") d, in("r8") e, in("r9") f,
+            lateout("rcx") _, lateout("r11") _,
+            options(nostack),
+        );
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        r
+    }
+    #[inline] unsafe fn sc3(n: u64, a: u64, b: u64, c: u64) -> i64 { sc6(n, a, b, c, 0, 0, 0) }
+
+    const SYS_MMAP: u64 = 9;
+    const SYS_MPROTECT: u64 = 10;
+    const SYS_MUNMAP: u64 = 11;
+    const SYS_RT_SIGACTION: u64 = 13;
+    const SYS_SIGALTSTACK: u64 = 131;
+    const SYS_PRCTL: u64 = 157;
+    const SYS_ARCH_PRCTL: u64 = 158;
+    const SYS_FUTEX: u64 = 202;
+    const SYS_WAIT4: u64 = 61;
+    const SYS_KILL: u64 = 62;
+    const SYS_GETPID: u64 = 39;
+
+    const PROT_RWX: u64 = 7;
+    const MAP_SHARED_FIXED: u64 = 0x01 | 0x10;
+    const MAP_PRIVATE_ANON_FIXED: u64 = 0x02 | 0x20 | 0x10;
+
+    unsafe fn backing_init() -> bool {
+        if BACKING_BASE != 0 { return true; }
+        let fd = sc3(319 /*memfd_create*/, b"easy-linux-v2\0".as_ptr() as u64, 0, 0);
+        if fd < 0 { return false; }
+        BACKING_FD = fd;
+        if sc3(77 /*ftruncate*/, fd as u64, BACKING_FRAMES * FRAME_SIZE, 0) < 0 { return false; }
+        // Fixed base at 64 TiB (below guest libs at 0x6000_0000_0000 and above
+        // the monitor area at 64 GiB), so it never collides with MON_* VAs.
+        let va = sc6(SYS_MMAP, 0x4000_0000_0000, BACKING_FRAMES * FRAME_SIZE, 3 /*RW*/,
+                     0x01 | 0x10 /*MAP_SHARED|MAP_FIXED*/, fd as u64, 0);
+        if va <= 0 { return false; }
+        BACKING_BASE = va as u64;
+        // Map the monitor's shared pages in the server too: event counter page
+        // (futex wake target) and the command buffer (the child reads commands).
+        sc6(SYS_MMAP, MON_EVENT_VA, FRAME_SIZE, PROT_RWX, MAP_SHARED_FIXED, fd as u64, 0);
+        sc6(SYS_MMAP, MON_SCRATCH_VA, (CMD_CAP as u64) * 32, PROT_RWX, MAP_SHARED_FIXED,
+            fd as u64, CMD_FRAME_OFF);
+        V2_ACTIVE = true;
+        true
+    }
+
+    #[inline]
+    pub unsafe fn frame_view(slot: usize) -> u64 {
+        BACKING_BASE + (slot as u64) * FRAME_SIZE
+    }
+
+    pub unsafe fn frame_create() -> Option<usize> {
+        if !backing_init() { return None; }
+        let idx = FRAME_NEXT;
+        if idx >= BACKING_FRAMES { return None; }
+        FRAME_NEXT += 1;
+        Some(idx as usize)
+    }
+
+    pub unsafe fn vspace_create() -> Option<usize> {
+        if !backing_init() { return None; }
+        let mut n = VSPACE_NEXT;
+        let mut tries = 0;
+        while tries < MAX_VSPACES {
+            if n >= MAX_VSPACES { n = 1; }
+            if !VSPACES[n] { VSPACES[n] = true; VSPACE_NEXT = if n + 1 >= MAX_VSPACES { 1 } else { n + 1 }; return Some(n); }
+            n += 1;
+            tries += 1;
+        }
+        None
+    }
+
+    pub unsafe fn vspace_destroy(vspace: usize) {
+        if vspace > 0 && vspace < MAX_VSPACES { VSPACES[vspace] = false; }
+        for i in 0..MAX_VMAPS { if VMAPS[i].used && VMAPS[i].vspace as usize == vspace { VMAPS[i].used = false; } }
+    }
+
+    pub unsafe fn frame_destroy(frame_slot: usize) {
+        // Frames are never reused by the server's own pool in base-linux; just
+        // clear any mapping entries referencing it.
+        for i in 0..MAX_VMAPS {
+            if VMAPS[i].used && VMAPS[i].frame as usize == frame_slot { VMAPS[i].used = false; }
+        }
+    }
+
+    /// Find a started task owning `vspace`.
+    unsafe fn live_task_for_vspace(vspace: usize) -> Option<usize> {
+        for t in TASKS.iter() {
+            if t.used && t.started && t.vspace == vspace { return Some(t.tf_slot); }
+        }
+        None
+    }
+
+    /// Append one mapping command to the shared command buffer for `tf_slot`.
+    unsafe fn push_cmd(tf_slot: usize, op: u64, va: u64, a: u64, b: u64) {
+        if tf_slot == 0 || BACKING_BASE == 0 { return; }
+        let tf = frame_view(tf_slot) as *mut u64;
+        let count = core::ptr::read_volatile(tf.add(W_CMDS)) as usize;
+        if count >= CMD_CAP { return; }
+        let cmd = (BACKING_BASE + CMD_FRAME_OFF) as *mut u64;
+        let o = count * 4;
+        core::ptr::write_volatile(cmd.add(o), op);
+        core::ptr::write_volatile(cmd.add(o + 1), va);
+        core::ptr::write_volatile(cmd.add(o + 2), a);
+        core::ptr::write_volatile(cmd.add(o + 3), b);
+        core::ptr::write_volatile(tf.add(W_CMDS), (count + 1) as u64);
+    }
+
+    pub unsafe fn vspace_map(vspace: usize, frame: usize, va: u64, rights: u8) -> bool {
+        let va = va & !0xfff;
+        // Update the mapping table (replace an existing entry at the same VA).
+        let mut slot = usize::MAX;
+        for i in 0..MAX_VMAPS {
+            if VMAPS[i].used && VMAPS[i].vspace as usize == vspace && VMAPS[i].va == va { slot = i; break; }
+            if !VMAPS[i].used && slot == usize::MAX { slot = i; }
+        }
+        if slot == usize::MAX { return false; }
+        VMAPS[slot] = MapEnt { vspace: vspace as u16, used: true, va, frame: frame as u32, rights };
+        if let Some(tf) = live_task_for_vspace(vspace) {
+            push_cmd(tf, CMD_MAP, va, frame as u64, rights as u64);
+        }
+        true
+    }
+
+    pub unsafe fn vspace_unmap(vspace: usize, va: u64) -> bool {
+        let va = va & !0xfff;
+        let mut found = false;
+        for i in 0..MAX_VMAPS {
+            if VMAPS[i].used && VMAPS[i].vspace as usize == vspace && VMAPS[i].va == va {
+                VMAPS[i].used = false; found = true;
+            }
+        }
+        if found {
+            if let Some(tf) = live_task_for_vspace(vspace) { push_cmd(tf, CMD_UNMAP, va, 0, 0); }
+        }
+        found
+    }
+
+    pub unsafe fn vspace_protect(vspace: usize, va: u64, rights: u8) -> bool {
+        let va = va & !0xfff;
+        let mut found = false;
+        for i in 0..MAX_VMAPS {
+            if VMAPS[i].used && VMAPS[i].vspace as usize == vspace && VMAPS[i].va == va {
+                VMAPS[i].rights = rights; found = true;
+            }
+        }
+        if found {
+            if let Some(tf) = live_task_for_vspace(vspace) { push_cmd(tf, CMD_PROTECT, va, rights as u64, 0); }
+        }
+        found
+    }
+
+    pub unsafe fn vspace_unmap_frame(vspace: usize, frame: usize) -> u64 {
+        let mut n = 0u64;
+        let mut vas: [u64; 32] = [0; 32];
+        let mut k = 0;
+        for i in 0..MAX_VMAPS {
+            if VMAPS[i].used && VMAPS[i].vspace as usize == vspace && VMAPS[i].frame as usize == frame {
+                let va = VMAPS[i].va;
+                VMAPS[i].used = false; n += 1;
+                if k < 32 { vas[k] = va; k += 1; }
+            }
+        }
+        if let Some(tf) = live_task_for_vspace(vspace) {
+            for i in 0..k { push_cmd(tf, CMD_UNMAP, vas[i], 0, 0); }
+        }
+        n
+    }
+
+    // ---- tasks ----
+    pub unsafe fn tcb_create(vspace: usize, entry: u64, stack_top: u64, _arg: u64) -> Option<usize> {
+        if vspace == 0 || vspace >= MAX_VSPACES || !VSPACES[vspace] { return None; }
+        for i in 0..MAX_TASKS {
+            if !TASKS[i].used {
+                TASKS[i] = TaskEnt { used: true, vspace, tf_slot: 0, entry, rsp: stack_top, tls: 0, handler: 0, pid: 0, started: false };
+                return Some(i + 1);
+            }
+        }
+        None
+    }
+    #[inline]
+    fn tid_idx(tid: usize) -> Option<usize> {
+        if tid == 0 || tid > MAX_TASKS { None } else { Some(tid - 1) }
+    }
+    pub unsafe fn tcb_set_trap_frame(tid: usize, frame_slot: usize) -> bool {
+        if let Some(i) = tid_idx(tid) { if TASKS[i].used { TASKS[i].tf_slot = frame_slot; return true; } }
+        false
+    }
+    pub unsafe fn tcb_set_handler(tid: usize, nslot: usize) -> bool {
+        if let Some(i) = tid_idx(tid) { if TASKS[i].used { TASKS[i].handler = nslot; return true; } }
+        false
+    }
+    pub unsafe fn tcb_set_tls(tid: usize, base: u64) -> bool {
+        if let Some(i) = tid_idx(tid) {
+            if TASKS[i].used {
+                TASKS[i].tls = base;
+                if TASKS[i].started && TASKS[i].tf_slot != 0 {
+                    push_cmd(TASKS[i].tf_slot, CMD_SET_TLS, 0, base, 0);
+                }
+                return true;
+            }
+        }
+        false
+    }
+    pub unsafe fn tcb_get_tls(tid: usize) -> Option<u64> {
+        tid_idx(tid).and_then(|i| if TASKS[i].used { Some(TASKS[i].tls) } else { None })
+    }
+    pub unsafe fn tcb_set_space(tid: usize, vspace: usize) -> bool {
+        if let Some(i) = tid_idx(tid) { if TASKS[i].used && vspace < MAX_VSPACES && VSPACES[vspace] { TASKS[i].vspace = vspace; return true; } }
+        false
+    }
+
+    #[inline]
+    unsafe fn tf_state(tf_slot: usize) -> u32 {
+        let tf = frame_view(tf_slot) as *const u32;
+        core::ptr::read_volatile(tf.add(W_STATE * 2))
+    }
+    unsafe fn tf_write_state(tf_slot: usize, v: u32) {
+        let tf = frame_view(tf_slot) as *mut u32;
+        core::ptr::write_volatile(tf.add(W_STATE * 2), v);
+    }
+    #[inline]
+    unsafe fn event_counter() -> &'static AtomicU32 {
+        &*(MON_EVENT_VA as *const AtomicU32)
+    }
+    unsafe fn futex_wait(addr: u64, val: u32) {
+        sc6(SYS_FUTEX, addr, 0 /*FUTEX_WAIT*/, val as u64, 0, 0, 0);
+    }
+    unsafe fn futex_wake(addr: u64) {
+        sc6(SYS_FUTEX, addr, 1 /*FUTEX_WAKE*/, 1, 0, 0, 0);
+    }
+
+    /// task_state: 0/1 running, 4 fault-parked, 6 syscall-parked, 3 dead.
+    pub unsafe fn task_state(tid: usize) -> u8 {
+        let i = match tid_idx(tid) { Some(i) => i, None => return 0 };
+        if !TASKS[i].used { return 0; }
+        if !TASKS[i].started { return 5; } // suspended
+        let tf = TASKS[i].tf_slot;
+        if tf != 0 {
+            let st = tf_state(tf);
+            if st == 1 {
+                let ev = core::ptr::read_volatile((frame_view(tf) as *const u64).add(W_EVENT));
+                return if ev == 2 { 4 } else { 6 };
+            }
+            if st == 3 { return 3; }
+        }
+        // Not parked: check whether the guest process died (killed / exited
+        // without a trap, e.g. fatal signal).
+        let pid = TASKS[i].pid;
+        if pid > 0 {
+            let mut status: i32 = 0;
+            let r = sc6(SYS_WAIT4, pid as u64, (&mut status) as *mut i32 as u64, 1 /*WNOHANG*/, 0, 0, 0);
+            if r == pid as i64 {
+                TASKS[i].pid = 0; // reaped
+                tf_write_state(tf, 3);
+                return 3;
+            }
+        }
+        1
+    }
+
+    pub unsafe fn task_kill(tid: usize) -> bool {
+        let i = match tid_idx(tid) { Some(i) => i, None => return false };
+        if !TASKS[i].used { return false; }
+        let pid = TASKS[i].pid;
+        if pid > 0 { sc3(SYS_KILL, pid as u64, 9 /*SIGKILL*/, 0); }
+        if TASKS[i].tf_slot != 0 { tf_write_state(TASKS[i].tf_slot, 3); }
+        TASKS[i].used = false;
+        true
+    }
+
+    /// Resume a parked task: state=2 and wake it.
+    pub unsafe fn resume_task(tid: usize) -> bool {
+        let i = match tid_idx(tid) { Some(i) => i, None => return false };
+        if !TASKS[i].used { return false; }
+        let tf = TASKS[i].tf_slot;
+        if tf == 0 { return false; }
+        if tf_state(tf) != 1 { return false; }
+        let sel = core::ptr::addr_of!(SELECTOR) as u64;
+        let _ = sel;
+        tf_write_state(tf, 2);
+        futex_wake(frame_view(tf) + (W_STATE as u64) * 8);
+        true
+    }
+
+    /// Non-blocking check: 1 if any guest task is parked, else 0.
+    pub unsafe fn notify_try() -> u64 {
+        for t in TASKS.iter() {
+            if t.used && t.started && t.tf_slot != 0 && tf_state(t.tf_slot) == 1 { return 1; }
+        }
+        0
+    }
+
+    /// Server wait for any trap: block on the event counter until a guest
+    /// increments it (race-free: futex rechecks the value).
+    pub unsafe fn wait_notify() -> u64 {
+        let addr = MON_EVENT_VA;
+        let cnt = event_counter();
+        let cur = cnt.load(Ordering::SeqCst);
+        // Quick check: if any task is already parked, return immediately.
+        for t in TASKS.iter() {
+            if t.used && t.started && t.tf_slot != 0 && tf_state(t.tf_slot) == 1 { return 1; }
+        }
+        if event_counter().load(Ordering::SeqCst) != cur { return 1; }
+        futex_wait(addr, cur);
+        1
+    }
+
+    // ---- guest monitor (runs inside each forked guest process) ----
+    const SA_SIGINFO: u64 = 4;
+    const SA_RESTORER: u64 = 0x04000000;
+    const SA_ONSTACK: u64 = 0x08000000;
+
+    #[repr(C)]
+    struct KSigaction { handler: u64, flags: u64, restorer: u64, mask: u64 }
+
+    unsafe fn raw_sigaction(sig: u64, handler: u64) {
+        let mut k = KSigaction {
+            handler,
+            flags: SA_SIGINFO | SA_RESTORER | SA_ONSTACK,
+            restorer: easy_sigreturn_trampoline as u64,
+            mask: 0,
+        };
+        sc6(SYS_RT_SIGACTION, sig, (&mut k) as *mut KSigaction as u64, 0, 8, 0, 0);
+    }
+
+    unsafe fn gregs_ptr(ctx: *mut u8) -> *mut u64 { ctx.add(40) as *mut u64 }
+
+    unsafe fn tf_words(tf_va: u64) -> *mut u64 { tf_va as *mut u64 }
+
+    unsafe fn gregs_to_tf(g: *mut u64, tf: *mut u64) {
+        core::ptr::write_volatile(tf.add(W_R15), *g.add(G_R15));
+        core::ptr::write_volatile(tf.add(W_R14), *g.add(G_R14));
+        core::ptr::write_volatile(tf.add(W_R13), *g.add(G_R13));
+        core::ptr::write_volatile(tf.add(W_R12), *g.add(G_R12));
+        core::ptr::write_volatile(tf.add(W_R11), *g.add(G_R11));
+        core::ptr::write_volatile(tf.add(W_R10), *g.add(G_R10));
+        core::ptr::write_volatile(tf.add(W_R9), *g.add(G_R9));
+        core::ptr::write_volatile(tf.add(W_R8), *g.add(G_R8));
+        core::ptr::write_volatile(tf.add(W_RBP), *g.add(G_RBP));
+        core::ptr::write_volatile(tf.add(W_RDI), *g.add(G_RDI));
+        core::ptr::write_volatile(tf.add(W_RSI), *g.add(G_RSI));
+        core::ptr::write_volatile(tf.add(W_RDX), *g.add(G_RDX));
+        core::ptr::write_volatile(tf.add(W_RCX), *g.add(G_RCX));
+        core::ptr::write_volatile(tf.add(W_RBX), *g.add(G_RBX));
+        core::ptr::write_volatile(tf.add(W_RAX), *g.add(G_RAX));
+        core::ptr::write_volatile(tf.add(W_RIP), *g.add(G_RIP));
+        core::ptr::write_volatile(tf.add(W_RFLAGS), *g.add(G_EFL));
+        core::ptr::write_volatile(tf.add(W_RSP), *g.add(G_RSP));
+    }
+    unsafe fn tf_to_gregs(tf: *mut u64, g: *mut u64) {
+        *g.add(G_R15) = core::ptr::read_volatile(tf.add(W_R15));
+        *g.add(G_R14) = core::ptr::read_volatile(tf.add(W_R14));
+        *g.add(G_R13) = core::ptr::read_volatile(tf.add(W_R13));
+        *g.add(G_R12) = core::ptr::read_volatile(tf.add(W_R12));
+        *g.add(G_R11) = core::ptr::read_volatile(tf.add(W_R11));
+        *g.add(G_R10) = core::ptr::read_volatile(tf.add(W_R10));
+        *g.add(G_R9) = core::ptr::read_volatile(tf.add(W_R9));
+        *g.add(G_R8) = core::ptr::read_volatile(tf.add(W_R8));
+        *g.add(G_RBP) = core::ptr::read_volatile(tf.add(W_RBP));
+        *g.add(G_RDI) = core::ptr::read_volatile(tf.add(W_RDI));
+        *g.add(G_RSI) = core::ptr::read_volatile(tf.add(W_RSI));
+        *g.add(G_RDX) = core::ptr::read_volatile(tf.add(W_RDX));
+        *g.add(G_RCX) = core::ptr::read_volatile(tf.add(W_RCX));
+        *g.add(G_RBX) = core::ptr::read_volatile(tf.add(W_RBX));
+        *g.add(G_RAX) = core::ptr::read_volatile(tf.add(W_RAX));
+        *g.add(G_RIP) = core::ptr::read_volatile(tf.add(W_RIP));
+        *g.add(G_EFL) = core::ptr::read_volatile(tf.add(W_RFLAGS));
+        *g.add(G_RSP) = core::ptr::read_volatile(tf.add(W_RSP));
+    }
+
+    #[inline]
+    unsafe fn rights_to_prot(rights: u8) -> u64 {
+        // P_READ=1, P_WRITE=2, P_USER=4. Pages are always executable (the
+        // easyos PTE path has no NX), so include PROT_EXEC.
+        1 | 4 | if rights & 2 != 0 { 2 } else { 0 }
+    }
+
+    unsafe fn apply_commands() {
+        let tf = tf_words(MON_TF_VA);
+        let count = core::ptr::read_volatile(tf.add(W_CMDS)) as usize;
+        if count == 0 { return; }
+        let cmd = MON_SCRATCH_VA as *const u64;
+        for i in 0..count {
+            let o = i * 4;
+            let op = core::ptr::read_volatile(cmd.add(o));
+            let va = core::ptr::read_volatile(cmd.add(o + 1));
+            let a = core::ptr::read_volatile(cmd.add(o + 2));
+            let b = core::ptr::read_volatile(cmd.add(o + 3));
+            match op {
+                CMD_MAP => {
+                    let frame = a;
+                    let prot = rights_to_prot(b as u8);
+                    sc6(SYS_MMAP, va, FRAME_SIZE, prot, MAP_SHARED_FIXED,
+                        BACKING_FD as u64, frame * FRAME_SIZE);
+                }
+                CMD_UNMAP => { sc3(SYS_MUNMAP, va, FRAME_SIZE, 0); }
+                CMD_PROTECT => { sc3(SYS_MPROTECT, va, FRAME_SIZE, rights_to_prot(a as u8)); }
+                CMD_SET_TLS => { sc6(SYS_ARCH_PRCTL, 0x1002 /*ARCH_SET_FS*/, a, 0, 0, 0, 0); }
+                _ => {}
+            }
+        }
+        core::ptr::write_volatile(tf.add(W_CMDS), 0);
+    }
+
+    /// Common park/wait/apply/resume logic for SIGSYS and SIGSEGV handlers.
+    /// Returns true if the handler should return normally (restorer); false if
+    /// it jumped into a restarted image (exec).
+    unsafe fn monitor_park(ctx: *mut u8, is_fault: bool, fault_addr: u64, fault_err: u64, fault_pc: u64) -> bool {
+        let g = gregs_ptr(ctx);
+        let tf = tf_words(MON_TF_VA);
+        // Allow the monitor's own syscalls while we handle the trap.
+        core::ptr::write_volatile(core::ptr::addr_of_mut!(SELECTOR), 0);
+        if is_fault {
+            core::ptr::write_volatile(tf.add(W_EVENT), 2);
+            core::ptr::write_volatile(tf.add(W_FAULT_ADDR), fault_addr);
+            core::ptr::write_volatile(tf.add(W_FAULT_ERR), fault_err);
+            core::ptr::write_volatile(tf.add(W_FAULT_PC), fault_pc);
+        } else {
+            core::ptr::write_volatile(tf.add(W_EVENT), 1);
+            core::ptr::write_volatile(tf.add(W_FAULT_ADDR), 0);
+            core::ptr::write_volatile(tf.add(W_FAULT_ERR), 0);
+            core::ptr::write_volatile(tf.add(W_FAULT_PC), 0);
+        }
+        gregs_to_tf(g, tf);
+        // Park and notify the server.
+        tf_write_state_local(tf, 1);
+        let cnt = event_counter();
+        cnt.fetch_add(1, Ordering::SeqCst);
+        futex_wake(MON_EVENT_VA);
+        // Wait until the server resumes us (state != 1).
+        let st_addr = (tf as u64) + (W_STATE as u64) * 8;
+        while core::ptr::read_volatile(tf.add(W_STATE)) == 1 {
+            let v = core::ptr::read_volatile(st_addr as *const u32);
+            if v == 1 { futex_wait(st_addr, 1); }
+        }
+        // Resume: apply any mapping commands, then read the reply registers.
+        apply_commands();
+        tf_to_gregs(tf, g);
+        let restart = core::ptr::read_volatile(tf.add(W_RESTART));
+        if restart != 0 {
+            core::ptr::write_volatile(tf.add(W_RESTART), 0);
+            core::ptr::write_volatile(tf.add(W_STATE), 0);
+            core::ptr::write_volatile(core::ptr::addr_of_mut!(SELECTOR), 1);
+            // Jump into the new image with the full register frame. Never returns.
+            easy_enter_frame(tf as *const u64);
+        }
+        core::ptr::write_volatile(tf.add(W_STATE), 0);
+        core::ptr::write_volatile(core::ptr::addr_of_mut!(SELECTOR), 1);
+        true
+    }
+    #[inline]
+    unsafe fn tf_write_state_local(tf: *mut u64, v: u64) {
+        core::ptr::write_volatile(tf.add(W_STATE), v);
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn easy_sigsys_handler(_sig: i32, _si: *const u8, ctx: *mut u8) {
+        let _ = monitor_park(ctx, false, 0, 0, 0);
+    }
+    #[no_mangle]
+    pub unsafe extern "C" fn easy_sigsegv_handler(_sig: i32, si: *const u8, ctx: *mut u8) {
+        let g = gregs_ptr(ctx);
+        let addr = core::ptr::read_volatile(si.add(16) as *const u64);
+        let err = *g.add(G_ERR);
+        let pc = *g.add(G_RIP);
+        let _ = monitor_park(ctx, true, addr, err, pc);
+    }
+
+    /// Set up the monitor inside the freshly forked guest process and jump to
+    /// the initial register frame.
+    unsafe fn child_enter(tid: usize) -> ! {
+        let t = TASKS[tid - 1];
+        let tf_slot = t.tf_slot;
+        // Map event page and shared command buffer.
+        sc6(SYS_MMAP, MON_EVENT_VA, FRAME_SIZE, PROT_RWX, MAP_SHARED_FIXED,
+            BACKING_FD as u64, 0);
+        sc6(SYS_MMAP, MON_SCRATCH_VA, (CMD_CAP as u64) * 32, PROT_RWX, MAP_SHARED_FIXED,
+            BACKING_FD as u64, CMD_FRAME_OFF);
+        // Alternate signal stack (monitor handlers never run on the guest stack).
+        sc6(SYS_MMAP, MON_ALT_VA, MON_ALT_SIZE, 3, MAP_PRIVATE_ANON_FIXED, u64::MAX, 0);
+        // Trap-frame page.
+        sc6(SYS_MMAP, MON_TF_VA, FRAME_SIZE, PROT_RWX, MAP_SHARED_FIXED,
+            BACKING_FD as u64, (tf_slot as u64) * FRAME_SIZE);
+        // Map all VSpace pages recorded before the fork.
+        let vspace = t.vspace;
+        for i in 0..MAX_VMAPS {
+            let m = VMAPS[i];
+            if m.used && m.vspace as usize == vspace {
+                let prot = rights_to_prot(m.rights);
+                sc6(SYS_MMAP, m.va, FRAME_SIZE, prot, MAP_SHARED_FIXED,
+                    BACKING_FD as u64, (m.frame as u64) * FRAME_SIZE);
+            }
+        }
+        // Signal stack + handlers.
+        let mut ss = [MON_ALT_VA, 0u64, MON_ALT_SIZE];
+        sc3(SYS_SIGALTSTACK, (&mut ss) as *mut [u64; 3] as u64, 0, 0);
+        raw_sigaction(31 /*SIGSYS*/, easy_sigsys_handler as u64);
+        raw_sigaction(11 /*SIGSEGV*/, easy_sigsegv_handler as u64);
+        // TLS base.
+        if t.tls != 0 { sc6(SYS_ARCH_PRCTL, 0x1002, t.tls, 0, 0, 0, 0); }
+        let tf = tf_words(MON_TF_VA);
+        // Initial register frame: if the trap frame already has a RIP (fork
+        // child), use it verbatim; otherwise emit the TCB_CREATE entry/rsp.
+        if core::ptr::read_volatile(tf.add(W_RIP)) == 0 {
+            for i in 0..22 { core::ptr::write_volatile(tf.add(i), 0); }
+            core::ptr::write_volatile(tf.add(W_RIP), t.entry);
+            core::ptr::write_volatile(tf.add(W_RSP), t.rsp);
+            core::ptr::write_volatile(tf.add(W_RFLAGS), 0x202);
+        }
+        core::ptr::write_volatile(tf.add(W_EVENT), 0);
+        core::ptr::write_volatile(tf.add(W_CMDS), 0);
+        core::ptr::write_volatile(tf.add(W_RESTART), 0);
+        core::ptr::write_volatile(tf.add(W_STATE), 0);
+        // Install Syscall User Dispatch. Allowed region = [64 KiB, 4 GiB):
+        // covers the monitor binary and its rt_sigreturn trampoline; guest
+        // images live at >= 512 GiB and are trapped.
+        let off: u64 = 0x1_0000;
+        let len: u64 = 0xffff_0000;
+        sc6(SYS_PRCTL, 59 /*PR_SET_SYSCALL_USER_DISPATCH*/, 1 /*DISPATCH_ON*/,
+            off, len, core::ptr::addr_of_mut!(SELECTOR) as u64, 0);
+        core::ptr::write_volatile(core::ptr::addr_of_mut!(SELECTOR), 1);
+        easy_enter_frame(tf as *const u64);
+    }
+
+    /// TCB_TASK_START: fork the guest process and enter the guest. Returns 1 in
+    /// the server (parent) and never returns in the child.
+    pub unsafe fn start_task(tid: usize) -> bool {
+        let i = match tid_idx(tid) { Some(i) => i, None => return false };
+        if !TASKS[i].used || TASKS[i].started { return false; }
+        if !backing_init() { return false; }
+        if TASKS[i].tf_slot == 0 { return false; }
+        let pid = sc6(57 /*fork*/, 0, 0, 0, 0, 0, 0);
+        if pid < 0 { return false; }
+        if pid == 0 {
+            TASKS[i].started = true;
+            TASKS[i].pid = sc3(SYS_GETPID, 0, 0, 0);
+            child_enter(tid);
+        }
+        TASKS[i].started = true;
+        TASKS[i].pid = pid;
+        true
     }
 }
 
@@ -1562,8 +2401,17 @@ pub fn sendv_fd(fd: u64, words: &[u64]) -> bool {
 /// Monotonic nanoseconds (for clock_ticks/clock_millis in Linux mode).
 pub fn mono_ns() -> u64 {
     let mut ts = [0u64; 2]; // (sec, nsec)
-    unsafe { sc3(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, ts.as_ptr() as u64, 0); }
-    ts[0] * 1_000_000_000 + ts[1]
+    unsafe {
+        // Volatile accesses: LLVM can otherwise fold loads of buffers that are
+        // only written through the syscall asm (observed with no_std builds,
+        // where the syscall wrapper is a separate non-inlined function).
+        core::ptr::write_volatile(&mut ts[0], 0);
+        core::ptr::write_volatile(&mut ts[1], 0);
+        sc3(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, ts.as_ptr() as u64, 0);
+        let sec = core::ptr::read_volatile(&ts[0]);
+        let nsec = core::ptr::read_volatile(&ts[1]);
+        sec * 1_000_000_000 + nsec
+    }
 }
 
 // ---- A6: HOST FILES — a host-backed block device / filesystem for base-linux --
