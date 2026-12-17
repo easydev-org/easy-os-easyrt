@@ -2041,6 +2041,10 @@ impl SessionTable {
 
 // ---- vDSO-style clock page (READ-only, mapped at a fixed VA by the kernel) ----
 /// Fixed user VA where the kernel maps the read-only clock page.
+/// Arch-specific to match the kernel's clock.rs: riscv64 Sv39 user VA is < 0x40_0000_0000.
+#[cfg(target_arch = "riscv64")]
+pub(crate) const CLOCK_VA: u64 = 0x23_0000_0000;
+#[cfg(not(target_arch = "riscv64"))]
 pub(crate) const CLOCK_VA: u64 = 0x80_2000_0000;
 
 #[repr(C)]
