@@ -1205,6 +1205,16 @@ pub fn cap_copy_named(src_slot: usize, target: usize, rights: u8, name: &[u8]) -
     if r == u64::MAX { None } else { Some(r as usize) }
 }
 
+/// Grant `src_slot` to `target` tagged with `name` AND an explicit BADGE (seL4
+/// `mint` badge). The receiver's messages on that cap carry `badge` to the peer
+/// (e.g. the zone manager badges a zone's fs-open cap with the zone name so the
+/// fs server binds the session to that zone's root directory).
+pub fn cap_copy_named_badged(src_slot: usize, target: usize, rights: u8, name: &[u8], badge: u64) -> Option<usize> {
+    let h = name_hash(name);
+    let r = unsafe { sys::invoke3(sys::inv(src_slot as u64, sys::m::CAP_COPY_NAMED), target as u64, (rights as u64) | (h << 32), badge) };
+    if r == u64::MAX { None } else { Some(r as usize) }
+}
+
 /// FNV-1a 32-bit of a name: the stable tag used to name capabilities. Same name ->
 /// same tag on every build/consumer, so grants are matched by NAME not position.
 pub const fn name_hash(name: &[u8]) -> u64 {
@@ -1487,6 +1497,15 @@ pub struct Request<'a> {
     pub arg: u32,
     pub data: Option<SharedBuffer>,
     pub words: &'a [u64],
+    /// Per-session label captured when this session was OPENed: the delivery
+    /// badge of the caller's open-endpoint capability (seL4 badge demux). A
+    /// server uses it as per-session policy state — e.g. the fs server maps a
+    /// zone's badge to that zone's root directory. The kernel stamps the badge;
+    /// the client cannot forge it. 0 = unbadged / root.
+    pub label: u64,
+    /// Monotonic session id (unique per accepted session; distinguishes a reused
+    /// slot index from a new session). Per-session server state keys off this.
+    pub session_id: u64,
 }
 
 /// What a `Server` wants the runtime to do after handling a request.
@@ -1519,7 +1538,7 @@ pub(crate) fn serve_server<S: Server>(req_ep: u64, reply_ep: u64, mut srv: S) ->
             (None, if n >= 2 { inw[1] as u32 } else { 0 }, n)
         };
         let words: &[u64] = if end > 2 { &inw[2..end] } else { &[] };
-        match srv.handle(Request { session: 0, op, arg, data, words }) {
+        match srv.handle(Request { session: 0, op, arg, data, words, label: 0, session_id: 0 }) {
             Action::Reply(rep) => { let _ = reply(rep); }
             Action::Stop => exit(0),
         }
@@ -1552,7 +1571,7 @@ pub fn serve_server_session<S: Server>(open_ep: u64, mut srv: S) -> ! {
                 (None, if n >= 2 { w[1] as u32 } else { 0 }, n)
             };
             let words: &[u64] = if end > 2 { &w[2..end] } else { &[] };
-            match srv.handle(Request { session: i, op, arg, data, words }) {
+            match srv.handle(Request { session: i, op, arg, data, words, label: table.sessions[i].label, session_id: table.sessions[i].id }) {
                 Action::Reply(rep) => { let _ = reply(rep); }
                 Action::Stop => { table.sessions[i].live = false; let _ = reply(0); }
             }
@@ -1872,6 +1891,11 @@ pub mod fs {
     pub const SOP_WRITE: u32    = 0x54;    // arg=buf_len; path@[0..], data@[256..]; reply bytes written
     pub const SOP_CLOSE: u32    = 0x55;    // arg=handle -> reply 0
     pub const SOP_STAT: u32     = 0x56;    // arg=buf_len; path@[0..] -> reply Stat{is_dir,size}
+    /// Bind this session's root directory (per-session view): path@buffer[0..].
+    /// The server only accepts it when the caller's open-endpoint badge equals
+    /// `name_hash(path)` (a root delegated by the zone manager); unbadged
+    /// sessions cannot leave the global root. Reply ok(1) / err(ERR_INVAL).
+    pub const SOP_SET_ROOT: u32 = 0x50;
     /// Bytes reserved at the start of a data buffer for the path / handle header.
     pub const SESS_HDR: usize = 256;
 
@@ -1963,6 +1987,22 @@ impl FsSession {
         let rep_ep = cap_objid(rep_slot)?;
         let sess = ClientSession::open(open_ep, rep_ep)?;
         Some(FsSession { sess })
+    }
+
+    /// Open a session rooted at `root` (e.g. b"/z/a"). The fs server honours the
+    /// root only if the open-endpoint cap carries the matching zone badge
+    /// (FNV-1a hash of `root`, minted by the zone manager). The root is set by a
+    /// `SOP_SET_ROOT` request on the session; a client without a badge cannot
+    /// set a root and stays at the server's global root.
+    pub fn open_root(open_ep: u64, root: &[u8]) -> Option<FsSession> {
+        let s = Self::open(open_ep)?;
+        if !root.is_empty() {
+            let mut q = SharedBuffer::create(fs::SESS_HDR)?;
+            wr_cstr(q.as_mut_slice(), 0, root);
+            let r = decode_reply(s.sess.call_buffer(fs::SOP_SET_ROOT, &[], &q));
+            if r.is_err() { return None; }
+        }
+        Some(s)
     }
 
     /// Read the whole file at `path`. Returns (buffer, len) on success. Fails if the
@@ -2066,13 +2106,16 @@ pub(crate) struct SessionSlot {
     pub id: u64,
     pub state: u64,
     pub live: bool,
+    /// Caller's open-endpoint delivery badge captured at OPEN (server-side
+    /// per-session policy label, e.g. the zone name badge for an fs root).
+    pub label: u64,
     /// The opening client's task id, so the server can reap this session when the
     /// client dies WITHOUT sending CLOSE (crashed clients must not leak slots).
     /// 0 = unknown (kernel-granted/open-by-hand session).
     pub client: u64,
 }
 impl SessionSlot {
-    pub const EMPTY: SessionSlot = SessionSlot { ep: 0, id: 0, state: 0, live: false, client: 0 };
+    pub const EMPTY: SessionSlot = SessionSlot { ep: 0, id: 0, state: 0, live: false, label: 0, client: 0 };
 }
 
 /// Client side: open a session against a service whose OPEN endpoint is
@@ -2175,6 +2218,9 @@ impl SessionTable {
             return None;
         }
         let client_tid = unpack_arg(w[0]) as u64;
+        // seL4-style badge demux: the badge of the client's OPEN-endpoint cap
+        // becomes this session's label (kernel-stamped, unforgeable).
+        let client_label = msg_badge();
         let client_reply_ep = cap_objid(client_reply_slot as usize)?;
         // Mint this client's private endpoint (SEND so the client can send to it,
         // RECV so we can receive, GRANT so we may hand it out).
@@ -2188,7 +2234,7 @@ impl SessionTable {
         let i = idx?;
         let id = self.next_id;
         self.next_id += 1;
-        self.sessions[i] = SessionSlot { ep, id, state: 0, live: true, client: client_tid };
+        self.sessions[i] = SessionSlot { ep, id, state: 0, live: true, label: client_label, client: client_tid };
         // Hand the session id + the new endpoint cap to the client on ITS reply ep.
         send_cap(client_reply_ep, id, sess_slot);
         Some(id)

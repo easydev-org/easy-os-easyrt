@@ -852,6 +852,7 @@ unsafe fn op(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
             let r = read_fd(o.a, v.as_mut_ptr() as *mut u8, 8);
             if r == 8 { v[0] } else { 0 }
         }
+        L::MSG_BADGE => 0, // base-linux has no kernel IPC badges; unbadged label
         L::IRQ_BIND => 0, // no real IRQs in base-linux (host services arrive in A3)
 
         L::SET_SUPERVISOR => { unsafe { sup_add(a as i64, b); } 0 }
