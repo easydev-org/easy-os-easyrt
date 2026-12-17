@@ -809,7 +809,7 @@ pub fn task_resume(tid: usize) -> bool {
 /// Map the caller's SharedPage (capability `page_slot`) into task `tid` at virtual
 /// address `va` (page-aligned). Zero-copy fix-up a fault supervisor performs before
 /// resuming a faulted child. Returns the VA, or None.
-pub(crate) fn map_into(tid: usize, page_slot: usize, va: u64) -> Option<u64> {
+pub fn map_into(tid: usize, page_slot: usize, va: u64) -> Option<u64> {
     let r = unsafe { sys::raw3(sys::MAP_INTO, tid as u64, page_slot as u64, va) };
     if r == u64::MAX { None } else { Some(r) }
 }
@@ -831,8 +831,11 @@ pub(crate) fn map_into(tid: usize, page_slot: usize, va: u64) -> Option<u64> {
 // ============================================================================
 
 /// Fixed VA a child maps its startup page at (must match kernel user::STARTUP_VA).
-pub(crate) const STARTUP_VA: u64 = 0x86_0000_0000;
-pub(crate) const STARTUP_MAGIC: u64 = 0x5354_4152_5455_5031; // "STARTUP1"
+#[cfg(target_arch = "riscv64")]
+pub const STARTUP_VA: u64 = 0x2C_0000_0000;
+#[cfg(not(target_arch = "riscv64"))]
+pub const STARTUP_VA: u64 = 0x86_0000_0000;
+pub const STARTUP_MAGIC: u64 = 0x5354_4152_5455_5031; // "STARTUP1"
 const BL_OFF: usize = 1024; // string blob begins here within the page
 
 
@@ -848,9 +851,16 @@ fn r64(p: *const u8, off: usize) -> u64 {
     v
 }
 
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn startup_argc() -> usize { unsafe { r64(STARTUP_VA as *const u8, 8) as usize } }
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn startup_envc() -> usize { unsafe { r64(STARTUP_VA as *const u8, 16) as usize } }
+#[cfg(target_os = "linux")]
+pub(crate) fn startup_argc() -> usize { 0 }
+#[cfg(target_os = "linux")]
+pub(crate) fn startup_envc() -> usize { 0 }
 
+#[cfg(not(target_os = "linux"))]
 fn read_entry(argv_base_entries: usize, i: usize, dst: &mut [u8]) -> usize {
     let hdr = 32 + (argv_base_entries + i) * 16;
     let off = unsafe { r64(STARTUP_VA as *const u8, hdr) } as usize;
@@ -858,6 +868,75 @@ fn read_entry(argv_base_entries: usize, i: usize, dst: &mut [u8]) -> usize {
     let n = core::cmp::min(len, dst.len());
     unsafe { core::ptr::copy_nonoverlapping((STARTUP_VA as usize + off) as *const u8, dst.as_mut_ptr(), n) };
     n
+}
+#[cfg(target_os = "linux")]
+fn read_entry(_argv_base_entries: usize, _i: usize, _dst: &mut [u8]) -> usize { 0 }
+
+/// Number of argv entries delivered through the startup page (0 if none).
+pub fn startup_arg_count() -> usize {
+    #[cfg(not(target_os = "linux"))]
+    { unsafe { if r64(STARTUP_VA as *const u8, 0) != STARTUP_MAGIC { return 0; } } }
+    startup_argc()
+}
+/// Number of env entries delivered through the startup page (0 if none).
+pub fn startup_env_count() -> usize {
+    #[cfg(not(target_os = "linux"))]
+    { unsafe { if r64(STARTUP_VA as *const u8, 0) != STARTUP_MAGIC { return 0; } } }
+    startup_envc()
+}
+/// Copy argv[i] into `dst`; returns its length (0 if absent).
+pub fn startup_argv(i: usize, dst: &mut [u8]) -> usize {
+    if i >= startup_arg_count() { return 0; }
+    read_entry(0, i, dst)
+}
+/// Copy env[i] into `dst`; returns its length (0 if absent).
+pub fn startup_env(i: usize, dst: &mut [u8]) -> usize {
+    let argc = startup_arg_count();
+    if i >= startup_env_count() { return 0; }
+    read_entry(argc, i, dst)
+}
+
+/// Parent side: fill a fresh startup SharedPage with argv/env (and optionally
+/// handle tokens) and return its cap slot. The caller maps it into the child at
+/// `STARTUP_VA` with `map_into(child, slot, STARTUP_VA)` before `start_task`.
+/// Returns None if the data does not fit in one page.
+pub fn build_startup_page(argv: &[&[u8]], env: &[&[u8]], handles: &[u64]) -> Option<usize> {
+    let slot = create_shared_page(CAP_READ | CAP_WRITE | CAP_GRANT)?;
+    let va = map_shared(slot)?;
+    let p = va as *mut u8;
+    let mut off = BL_OFF;
+    let mut entries = [0u64; 64]; // pairs (off,len) for argv then env
+    let mut nent = 0usize;
+    for (kind, list) in [(0usize, argv), (1usize, env)] {
+        let _ = kind;
+        for s in list.iter() {
+            if nent >= 32 { return None; }
+            let l = s.len();
+            if off + l > 4096 { return None; }
+            unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), p.add(off), l) };
+            entries[nent * 2] = off as u64;
+            entries[nent * 2 + 1] = l as u64;
+            nent += 1;
+            off += l;
+        }
+        if kind == 0 { /* argv done; env follows */ }
+    }
+    let argc = argv.len();
+    let envc = env.len();
+    unsafe {
+        core::ptr::write_bytes(p, 0, 32);
+        w64(p, 0, STARTUP_MAGIC);
+        w64(p, 8, argc as u64);
+        w64(p, 16, envc as u64);
+        w64(p, 24, handles.len() as u64);
+        // entry table: argv entries then env entries
+        let mut e = 0usize;
+        for i in 0..argc { w64(p, 32 + e * 16, entries[i * 2]); w64(p, 32 + e * 16 + 8, entries[i * 2 + 1]); e += 1; }
+        for i in 0..envc { let j = argc + i; w64(p, 32 + e * 16, entries[j * 2]); w64(p, 32 + e * 16 + 8, entries[j * 2 + 1]); e += 1; }
+        let mut ho = 32 + e * 16;
+        for &h in handles.iter() { w64(p, ho, h); ho += 8; }
+    }
+    Some(slot)
 }
 
 /// The object id behind a capability slot (e.g. an Endpoint id you can send to
