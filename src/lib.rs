@@ -90,6 +90,10 @@ pub mod sys {
         pub const TCB_SET_TLS: u32 = 53;
         pub const TCB_RESUME: u32 = 54;
         pub const TCB_SET_SPACE: u32 = 55;
+        pub const TCB_READ_REGS: u32 = 56;
+        pub const TCB_WRITE_REGS: u32 = 57;
+        pub const TCB_GET_TLS: u32 = 58;
+        pub const TCB_TASK_EXIT_CODE: u32 = 59;
         // VSpace
         pub const VSPACE_MAP: u32 = 10;
         pub const VSPACE_UNMAP: u32 = 11;
@@ -776,6 +780,34 @@ pub fn set_tls(tid: usize, base: u64) -> bool {
 /// shared trap frame). Returns true if the task was parked.
 pub fn resume_task(tid: usize) -> bool {
     (unsafe { sys::invoke1(sys::inv_root(sys::m::TCB_RESUME), tid as u64) }) == 1
+}
+
+/// Read the full trap-frame register context of a delegated task into `out`
+/// (seL4 TCB.ReadRegisters). Returns the number of words copied, or None.
+pub fn read_regs(tid: usize, out: &mut [u64]) -> Option<usize> {
+    let n = out.len().min(64);
+    let r = unsafe { sys::invoke3(sys::inv_root(sys::m::TCB_READ_REGS), tid as u64, out.as_mut_ptr() as u64, n as u64) };
+    if r == u64::MAX { None } else { Some(n.min(r as usize)) }
+}
+
+/// Write the full trap-frame register context of a delegated task from `words`
+/// (seL4 TCB.WriteRegisters). Returns the number of words written, or None.
+pub fn write_regs(tid: usize, words: &[u64]) -> Option<usize> {
+    let n = words.len().min(64);
+    let r = unsafe { sys::invoke3(sys::inv_root(sys::m::TCB_WRITE_REGS), tid as u64, words.as_ptr() as u64, n as u64) };
+    if r == u64::MAX { None } else { Some(r as usize) }
+}
+
+/// User TLS base of a task (x86 FS_BASE / aarch64 TPIDR_EL0 / riscv tp).
+pub fn get_tls(tid: usize) -> Option<u64> {
+    let r = unsafe { sys::invoke1(sys::inv_root(sys::m::TCB_GET_TLS), tid as u64) };
+    if r == u64::MAX { None } else { Some(r) }
+}
+
+/// Exit code of a dead task (non-blocking); None while alive.
+pub fn task_exit_code(tid: usize) -> Option<u64> {
+    let r = unsafe { sys::invoke1(sys::inv_root(sys::m::TCB_TASK_EXIT_CODE), tid as u64) };
+    if r == u64::MAX { None } else { Some(r) }
 }
 
 /// Create a task in an existing VSpace (cap slot) — the caller builds the
