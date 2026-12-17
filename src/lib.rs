@@ -1176,6 +1176,17 @@ pub fn set_priority(tid: usize, prio: u8) -> bool {
     (unsafe { sys::invoke2(sys::inv_root(sys::m::TCB_SET_PRIORITY), tid as u64, prio as u64) }) == 0
 }
 
+/// Bind an MCS-style scheduling context to task `tid`: it may run at most
+/// `budget` timer ticks per `period` ticks (0 = unbounded).
+pub fn set_sched_context(tid: usize, budget: u64, period: u64) -> bool {
+    (unsafe { sys::invoke3(sys::inv_root(sys::m::TCB_SET_SCHED_CONTEXT), tid as u64, budget, period) }) == 0
+}
+
+/// Timer ticks task `tid` has actually run (MCS accounting).
+pub fn ticks_run(tid: usize) -> u64 {
+    unsafe { sys::invoke1(sys::inv_root(sys::m::TCB_TICKS_RUN), tid as u64) }
+}
+
 /// Copy (grant) our capability `src_slot` to task `target` with `rights` bits,
 /// returning the slot in the target's table. Requires the source cap to carry
 /// GRANT (seL4 rule) and rights ⊆ source. Lets a userspace init hand services
