@@ -85,6 +85,100 @@ mod sysnr {
     pub const SYS_AT_EMPTY_PATH: u64 = 0x1000;
 }
 use sysnr::*;
+/// ABI v1 syscall numbers (internal op codes for the base-linux backend).
+mod L {
+    pub const LOG: u64 = 1;
+    pub const EXIT: u64 = 2;
+    pub const SEND: u64 = 10;
+    pub const RECV: u64 = 11;
+    pub const SENDV: u64 = 55;
+    pub const RECVV: u64 = 56;
+    pub const RECVV_NB: u64 = 103;
+    pub const VCPU_CREATE: u64 = 104;
+    pub const VCPU_VMWRITE: u64 = 105;
+    pub const VCPU_VMREAD: u64 = 106;
+    pub const VCPU_RUN: u64 = 107;
+    pub const VCPU_EXITINFO: u64 = 108;
+    pub const VCPU_CAPMSR: u64 = 109;
+    pub const VCPU_SETESI: u64 = 110;
+    pub const VCPU_GETGPR: u64 = 111;
+    pub const VCPU_SETGPR: u64 = 112;
+    pub const MSR: u64 = 113;
+    pub const VCPU_TRAPIO: u64 = 114;
+    pub const CALL: u64 = 58;
+    pub const CALLV: u64 = 59;
+    pub const PING: u64 = 57;
+    pub const SELF: u64 = 98;
+    pub const UNMAP_FRAME: u64 = 99;
+    pub const VSPACE_MAP: u64 = 100;
+    pub const VSPACE_UNMAP: u64 = 101;
+    pub const UNTYPED_SPLIT: u64 = 102;
+    pub const GRANT: u64 = 12;
+    pub const OBJ_CREATE: u64 = 20;
+    pub const OBJ_DESTROY: u64 = 21;
+    pub const CAP_COUNT: u64 = 22;
+    pub const SHARED_MAP: u64 = 24;
+    pub const PUTS: u64 = 27;
+    pub const CONSOLE_PUT: u64 = 28;
+    pub const CAP_FIND: u64 = 32;
+    pub const CAP_LAST: u64 = 33;
+    pub const SEND_CAPS: u64 = 34;
+    pub const DEVICE_MAP: u64 = 40;
+    pub const SHARED_PHYS: u64 = 41;
+    pub const PLATFORM_DEVICE: u64 = 42;
+    pub const SPAWN: u64 = 50;
+    pub const WAIT: u64 = 51;
+    pub const YIELD: u64 = 52;
+    pub const SLEEP: u64 = 53;
+    pub const REGION_CREATE: u64 = 60;
+    pub const REGION_MAP: u64 = 61;
+    pub const REGION_PHYS: u64 = 62;
+    pub const REGION_FRAME: u64 = 63;
+    pub const REGION_PAGES: u64 = 64;
+    pub const NOTIFY: u64 = 70;
+    pub const WAIT_NOTIFY: u64 = 71;
+    pub const IRQ_BIND: u64 = 72;
+    pub const CAP_DERIVE: u64 = 73;
+    pub const CAP_REVOKE: u64 = 74;
+    pub const CAP_COPY: u64 = 75;
+    pub const TASK_CREATE: u64 = 80;
+    pub const THREAD_CREATE: u64 = 115;
+    pub const THREAD_PARK: u64 = 116;
+    pub const THREAD_UNPARK: u64 = 117;
+    pub const VCPU_MSR_PASSTHRU: u64 = 118;
+    pub const VCPU_SETMSRSHADOW: u64 = 119;
+    pub const CALL_TIMEOUT: u64 = 120;
+    pub const CALL_STATUS: u64 = 121;
+    pub const TASK_ALIVE: u64 = 122;
+    pub const NOTIFY_TRY: u64 = 123;
+    pub const TASK_STATE: u64 = 124;
+    pub const SPAWN_SUSPEND: u64 = 125;
+    pub const TASK_START: u64 = 126;
+    pub const CAP_COPY_NAMED: u64 = 127;
+    pub const CAP_FIND_NAME: u64 = 128;
+    pub const SET_UNIX_SUP: u64 = 129;
+    pub const SUP_WRITEMEM: u64 = 134;
+    pub const SET_SUPERVISOR: u64 = 81;
+    pub const FAULT_INFO: u64 = 82;
+    pub const TASK_KILL: u64 = 83;
+    pub const TASK_RESUME: u64 = 84;
+    pub const MAP_INTO: u64 = 85;
+    pub const CAP_OBJID: u64 = 86;
+    pub const MSG_BADGE: u64 = 87;
+    pub const SET_PRIORITY: u64 = 88;
+    pub const REPLY: u64 = 89;
+    pub const REPLY_RECV: u64 = 66;
+    pub const DISABLE_FPU: u64 = 67;
+    pub const UNTYPED_CREATE: u64 = 90;
+    pub const UNTYPED_RETYPE: u64 = 91;
+    pub const MAP_FRAME: u64 = 92;
+    pub const SET_SCHED_CONTEXT: u64 = 93;
+    pub const TICKS_RUN: u64 = 94;
+    pub const TCB_CONFIGURE: u64 = 95;
+    pub const SC_CONFIGURE: u64 = 96;
+    pub const TCB_BIND_RUN: u64 = 97;
+}
+
 const AF_UNIX: u64 = 1;
 const SOCK_SEQPACKET: u64 = 5;
 const PROT_RW: u64 = 3;
@@ -324,12 +418,47 @@ fn put_dec(buf: &mut [u8; 64], n: &mut usize, mut v: u64) {
 /// The syscall dispatcher: easyos number -> Linux mechanism. `u64::MAX` means
 /// "unsupported in base-linux", which every typed wrapper already maps to
 /// None/error — an explicit boundary, never a silent wrong answer.
-pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
+pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
     use crate::sys as S;
-    let _ = d;
+    let _ = e;
+    // ---- ABI v2 core syscalls (1..25) ----
+    match n {
+        crate::sys::LOG => return op(L::LOG, a, b, c, d, e),
+        crate::sys::EXIT => return op(L::EXIT, a, b, c, d, e),
+        crate::sys::YIELD => return op(L::YIELD, a, b, c, d, e),
+        crate::sys::SLEEP => return op(L::SLEEP, a, b, c, d, e),
+        crate::sys::SEND => return op(L::SEND, a, b, c, d, e),
+        crate::sys::RECV => return op(L::RECV, a, b, c, d, e),
+        crate::sys::CALL => return op(L::CALL, a, b, c, d, e),
+        crate::sys::REPLY => return op(L::REPLY, a, b, c, d, e),
+        crate::sys::REPLY_RECV => return u64::MAX,
+        crate::sys::SENDV => return op(L::SENDV, a, b, c, d, e),
+        crate::sys::RECVV => return op(L::RECVV, a, b, c, d, e),
+        crate::sys::RECVV_NB => return op(L::RECVV_NB, a, b, c, d, e),
+        crate::sys::CALL_TIMEOUT => return op(L::CALL_TIMEOUT, a, b, c, d, e),
+        crate::sys::CALL_STATUS => return op(L::CALL_STATUS, a, b, c, d, e),
+        crate::sys::NOTIFY => return op(L::NOTIFY, a, b, c, d, e),
+        crate::sys::WAIT_NOTIFY => return op(L::WAIT_NOTIFY, a, b, c, d, e),
+        crate::sys::NOTIFY_TRY => return op(L::NOTIFY_TRY, a, b, c, d, e),
+        crate::sys::SELF => return op(L::SELF, a, b, c, d, e),
+        crate::sys::PING => return 0x1234,
+        crate::sys::CONSOLE_PUT => return op(L::CONSOLE_PUT, a, b, c, d, e),
+        crate::sys::SPAWN => return op(L::SPAWN, a, b, c, d, e),
+        crate::sys::WAIT => return op(L::WAIT, a, b, c, d, e),
+        crate::sys::SEND_CAPS => return op(L::SEND_CAPS, a, b, c, d, e),
+        crate::sys::CALLV => return op(L::CALLV, a, b, c, d, e),
+        crate::sys::INVOKE => return invoke(a, b, c, d, e),
+        _ => return u64::MAX,
+    }
+}
+
+/// Legacy op implementations (ABI v1 numbers), reached from the v2 core
+/// syscalls and from `invoke` (the base-linux emulation of INVOKE methods).
+unsafe fn op(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
+    let _ = e;
     match n {
         // ---- logging / console / process ----
-        S::LOG => {
+        L::LOG => {
             // Emit the SAME line the kernel's SYS_LOG prints, so existing test
             // parsers (`rdi=(\d+)`) work unchanged against native runs.
             write_str(b"[mk]   syscall#1 log from task ");
@@ -339,34 +468,34 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
             write_str(b")\n");
             0
         }
-        S::CONSOLE_PUT => { let byte = [a as u8]; write_fd(1, byte.as_ptr(), 1); 0 }
-        S::PUTS => {
+        L::CONSOLE_PUT => { let byte = [a as u8]; write_fd(1, byte.as_ptr(), 1); 0 }
+        L::PUTS => {
             let p = a as *const u8;
             let mut i = 0usize;
             while i < 4096 && *p.add(i) != 0 { i += 1; }
             write_fd(1, p, i as u64);
             0
         }
-        S::EXIT => { sc1(SYS_EXIT_GROUP, a); loop {} }
-        S::YIELD => { sc1(SYS_SCHED_YIELD, 0); 0 }
-        S::SLEEP => {
+        L::EXIT => { sc1(SYS_EXIT_GROUP, a); loop {} }
+        L::YIELD => { sc1(SYS_SCHED_YIELD, 0); 0 }
+        L::SLEEP => {
             // 1 tick == 1 ms in Linux mode (kernel HZ is runtime; documented).
             let ts = [a / 1000, (a % 1000) * 1_000_000];
             sc3(SYS_NANOSLEEP, ts.as_ptr() as u64, 0, 0);
             0
         }
-        S::SELF => sc1(SYS_GETTID, 0) as u64,
-        S::PING => 0x1234,
-        S::TICKS_RUN => mono_ns() / 1_000_000,
+        L::SELF => sc1(SYS_GETTID, 0) as u64,
+        L::PING => 0x1234,
+        L::TICKS_RUN => mono_ns() / 1_000_000,
 
         // ---- A3/A5: spawn a separate easyos ELF as a Linux process ----
         // SPAWN_SUSPEND keeps the child blocked until TASK_START (the init model):
         // parent grants caps into it (CAP_COPY*) then releases it.
-        S::SPAWN_SUSPEND => {
+        L::SPAWN_SUSPEND => {
             let img = core::slice::from_raw_parts(a as *const u8, b as usize);
             spawn_suspended(img).unwrap_or(u64::MAX)
         }
-        S::SPAWN => {
+        L::SPAWN => {
             let img = core::slice::from_raw_parts(a as *const u8, b as usize);
             match spawn_suspended(img) {
                 Some(pid) => { release_child(pid); pid }
@@ -374,23 +503,23 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
             }
         }
         // TASK_START(pid): release a suspended child. Returns 1 (was suspended).
-        S::TASK_START => if release_child(a) { 1 } else { 0 },
-        S::WAIT => wait_child(a as isize) as u64,
+        L::TASK_START => if release_child(a) { 1 } else { 0 },
+        L::WAIT => wait_child(a as isize) as u64,
         // TASK_ALIVE(pid) -> 1 if alive else 0 (kill(pid,0) == 0 iff the proc exists
         // and is signalable). TASK_STATE -> 1 (alive) / 3 (dead). This is what a
         // session server's reap_dead() uses to drop dead clients — without it every
         // freshly opened session is wrongly reaped before it is ever served.
-        S::TASK_ALIVE => unsafe { if child_alive(a as i64) { 1 } else { 0 } },
+        L::TASK_ALIVE => unsafe { if child_alive(a as i64) { 1 } else { 0 } },
         // raw state: alive=>1 (runnable), not alive=>3 (dead). (Faulted=4 needs a
         // kernel fault channel base-linux lacks; resilience stays microkernel-only.)
-        S::TASK_STATE => unsafe {
+        L::TASK_STATE => unsafe {
             if child_alive(a as i64) { 1 }
             else { if sup_is_supervised(a as i64) { 4 } else { 3 } }
         },
-        S::TASK_KILL => { unsafe { sup_clear(a as i64); let _ = sc6(SYS_KILL, a, 9 /*SIGKILL*/, 0, 0, 0, 0); } 1 }
+        L::TASK_KILL => { unsafe { sup_clear(a as i64); let _ = sc6(SYS_KILL, a, 9 /*SIGKILL*/, 0, 0, 0, 0); } 1 }
 
         // ---- objects ----
-        S::OBJ_CREATE => match a {
+        L::OBJ_CREATE => match a {
             0 => {
                 let mut sv = [0i32; 2];
                 // CLOEXEC: children must NOT inherit endpoint ends by fork; only the
@@ -429,7 +558,7 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
         // `src_slot` with the name hash so it can be found by name, and record it
         // in this task's name table. In base-linux the "grant" is same-process-tree
         // (fork inherits the table; exec serialises it), so we just record.
-        S::CAP_COPY => {
+        L::CAP_COPY => {
             // CAP_COPY(src_slot, target, rights). If target is a held child pid,
             // pass the fd to it (unnamed). Otherwise local no-op (fd already ours).
             if held_find(b).is_some() {
@@ -437,7 +566,7 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
             }
             a
         }
-        S::CAP_COPY_NAMED => {
+        L::CAP_COPY_NAMED => {
             // CAP_COPY_NAMED(src_slot, target, rights|hash<<32). If `target` is a
             // held (suspended) child pid, pass the fd to it via SCM_RIGHTS and
             // remember its name. Otherwise it is a local self-grant: record locally.
@@ -461,7 +590,7 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
             a
         }
         // CAP_FIND_NAME(kind_tag, hash) -> slot
-        S::CAP_FIND_NAME => {
+        L::CAP_FIND_NAME => {
             let kind = a; let h = b;
             unsafe {
                 let mut i = 0usize;
@@ -472,15 +601,15 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
             }
             u64::MAX
         }
-        S::CAP_OBJID => obj_get(a).map(|o| o.a).unwrap_or(u64::MAX),
-        S::CAP_LAST => {
+        L::CAP_OBJID => obj_get(a).map(|o| o.a).unwrap_or(u64::MAX),
+        L::CAP_LAST => {
             // The object slot that received a capability with the last RECV/RECVV,
             // or -1 if none. Set by recv_capture() when an SCM_RIGHTS fd arrived.
             unsafe { LAST_CAP_SLOT as u64 }
         }
         // CAP_FIND(tag, id, nth): the nth object slot of `tag` whose objid == id
         // (id == u64::MAX = any), in slot order. This is what find_cap_nth uses.
-        S::CAP_FIND => {
+        L::CAP_FIND => {
             let tag = a; let want_id = b; let nth = c as usize;
             let okind = match tag { 0 => K_ENDPOINT, 1 => K_PAGE, 3 => K_REGION, 4 => K_NOTIF, 5 => K_FREE, _ => K_FREE };
             let mut seen = 0usize;
@@ -503,29 +632,29 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
             }
             u64::MAX
         }
-        S::CAP_COUNT => unsafe { (NNAMES as u64) },
+        L::CAP_COUNT => unsafe { (NNAMES as u64) },
 
-        S::SHARED_MAP => {
+        L::SHARED_MAP => {
             let o = match obj_get(a) { Some(o) => o, None => return u64::MAX };
             if o.kind != K_PAGE { return u64::MAX; }
             let va = sc6(SYS_MMAP, 0, o.len, PROT_RW, MAP_SHARED, o.a, 0);
             if va < 0 { u64::MAX } else { va as u64 }
         }
-        S::SHARED_PHYS => obj_get(a).map(|o| o.a).unwrap_or(0),
+        L::SHARED_PHYS => obj_get(a).map(|o| o.a).unwrap_or(0),
 
         // UNTYPED_CREATE(pages): base-linux has no untyped memory; regions are backed
         // by memfds directly. Return a benign token (slot 0) so callers using the
         // untyped->region path (init's framebuffer) proceed; REGION_CREATE ignores it.
-        S::UNTYPED_CREATE => 0,
+        L::UNTYPED_CREATE => 0,
         // PLATFORM_DEVICE(slot)/DEVICE_MAP: base-linux fakes ONE virtio-mmio block
         // device (slot 2) so the REAL bootinit_rs's find_dev(2) succeeds and it
         // bootstraps the block driver from the archive. The device page carries the
         // virtio magic + DeviceID=2; the actual block driver (hostblk) is host-file
         // backed and never reads this page.
-        S::PLATFORM_DEVICE => {
+        L::PLATFORM_DEVICE => {
             if a == 2 { 2 } else { u64::MAX }
         }
-        S::DEVICE_MAP => {
+        L::DEVICE_MAP => {
             if a != 2 { return u64::MAX; }
             // One zeroed page we can write the virtio header into; return its VA.
             static mut MMIO: [u8; 4096] = [0u8; 4096];
@@ -539,7 +668,7 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
             }
             base
         }
-        S::REGION_CREATE => {
+        L::REGION_CREATE => {
             // A SharedRegion is backed by a memfd so it can be passed to a child and
             // re-mapped there (anonymous mmap cannot cross processes). `a` = pages.
             if a == 0 { return u64::MAX; }
@@ -553,7 +682,7 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
                 None => { sc1(SYS_CLOSE, fd); u64::MAX }
             }
         }
-        S::REGION_MAP => {
+        L::REGION_MAP => {
             // mmap the region's memfd into THIS process. Accept both region- and
             // page-backed objects (a received memfd buffer may be adopted as either).
             let o = match obj_get(a) { Some(o) => o, None => { dbg(6, a, 777); return u64::MAX; } };
@@ -561,14 +690,14 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
             let va = sc6(SYS_MMAP, 0, o.len, PROT_RW, MAP_SHARED, o.a, 0);
             if va < 0 { u64::MAX } else { va as u64 }
         }
-        S::REGION_PHYS => obj_get(a).map(|o| o.a).unwrap_or(0),
-        S::REGION_PAGES => obj_get(a).map(|o| o.len / 4096).unwrap_or(0),
-        S::REGION_FRAME => 0, // no physical addresses in base-linux (no DMA)
+        L::REGION_PHYS => obj_get(a).map(|o| o.a).unwrap_or(0),
+        L::REGION_PAGES => obj_get(a).map(|o| o.len / 4096).unwrap_or(0),
+        L::REGION_FRAME => 0, // no physical addresses in base-linux (no DMA)
 
         // ---- IPC: one SEQPACKET message per send/recv. The endpoint id passed by
         //      the typed API is `cap_objid` = the kept fd, so use it directly. ----
-        S::SEND => { write_fd(a, (&b as *const u64) as *const u8, 8); 0 }
-        S::SENDV => {
+        L::SEND => { write_fd(a, (&b as *const u64) as *const u8, 8); 0 }
+        L::SENDV => {
             let cnt = c.min(MSG_WORDS as u64);
             write_fd(a, b as *const u8, cnt * 8); 0
         }
@@ -576,7 +705,7 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
         // cap slot, its fd via SCM_RIGHTS (capability transfer — the fs session
         // OPEN handshake and shared-buffer RPC rely on this). We transfer the first
         // cap (the real protocol sends one); the word rides in the payload.
-        S::SEND_CAPS => {
+        L::SEND_CAPS => {
             let word = b;
             let slots_ptr = c as *const u64;
             let count = d as usize;
@@ -594,7 +723,7 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
             let r = sendmsg_fd(a, xfd, wbuf.as_mut_ptr() as *const u8, 8);
             if r == 8 { 0 } else { u64::MAX }
         }
-        S::RECV => {
+        L::RECV => {
             let mut w = [0u64; 1];
             let mut got: i64 = -1;
             let r = recvmsg_fd(a, w.as_mut_ptr() as *mut u8, 8, &mut got, false);
@@ -604,8 +733,8 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
                 w[0]
             } else { u64::MAX }
         }
-        S::RECVV | S::RECVV_NB => {
-            let dontwait = n == S::RECVV_NB;
+        L::RECVV | L::RECVV_NB => {
+            let dontwait = n == L::RECVV_NB;
             let max = c.min(MSG_WORDS as u64);
             let mut got: i64 = -1;
             let r = recvmsg_fd(a, b as *mut u8, (max * 8) as usize, &mut got, dontwait);
@@ -627,7 +756,7 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
         //      `reply_fd` argument is accepted for API parity with the kernel's
         //      separate reply endpoint, but the duplex socketpair makes send/recv
         //      symmetric). ----
-        S::CALL | S::CALL_TIMEOUT => {
+        L::CALL | L::CALL_TIMEOUT => {
             let send_fd = a;
             let _ = b; // reply_ep: same duplex channel
             // d = deadline ticks (only CALL_TIMEOUT passes it; plain CALL passes 0).
@@ -658,7 +787,7 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
         // CALLV(desc): multi-word request/reply. desc is a CallDescRaw pointer
         // {send_ep, reply_ep, in_words, in_nwords, ..., out_words, out_nwords, ...}.
         // Write in_words on send_ep, then read up to out_nwords reply words.
-        S::CALLV => {
+        L::CALLV => {
             #[repr(C)]
             struct Desc { send_ep: u64, reply_ep: u64, in_words: u64, in_nwords: u64,
                           in_caps: u64, in_ncaps: u64, out_words: u64, out_nwords: u64,
@@ -699,8 +828,8 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
                 (r as u64) / 8
             }
         }
-        S::CALL_STATUS => LAST_CALL_STATUS as u64,
-        S::REPLY => {
+        L::CALL_STATUS => LAST_CALL_STATUS as u64,
+        L::REPLY => {
             // Reply to the session caller. Prefer the fd of the last MULTI-WORD
             // receive (the session call); intervening block-driver single-word recvs
             // must not redirect it. Fall back to LAST_RECV_FD for single-word calls.
@@ -709,24 +838,97 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
         }
 
         // ---- notifications: eventfd ----
-        S::NOTIFY | S::NOTIFY_TRY => {
+        L::NOTIFY | L::NOTIFY_TRY => {
             let o = match obj_get(a) { Some(o) => o, None => return u64::MAX };
             if o.kind != K_NOTIF { return u64::MAX; }
             unsafe { if sup_pending_fault() { return 1; } }
             let v = [1u64];
             write_fd(o.a, v.as_ptr() as *const u8, 8); 0
         }
-        S::WAIT_NOTIFY => {
+        L::WAIT_NOTIFY => {
             let o = match obj_get(a) { Some(o) => o, None => return 0 };
             if o.kind != K_NOTIF { return 0; }
             let mut v = [0u64; 1];
             let r = read_fd(o.a, v.as_mut_ptr() as *mut u8, 8);
             if r == 8 { v[0] } else { 0 }
         }
-        S::IRQ_BIND => 0, // no real IRQs in base-linux (host services arrive in A3)
+        L::IRQ_BIND => 0, // no real IRQs in base-linux (host services arrive in A3)
 
-        S::SET_SUPERVISOR => { unsafe { sup_add(a as i64, b); } 0 }
+        L::SET_SUPERVISOR => { unsafe { sup_add(a as i64, b); } 0 }
         _ => u64::MAX, // unsupported in base-linux: explicit, never silent
+    }
+}
+
+/// base-linux emulation of ABI v2 `INVOKE`: decode the method and call the
+/// same legacy op the microkernel uses. Methods that are kernel-only
+/// (Vcpu, TCB configure, ...) return u64::MAX, as the old dispatcher did.
+unsafe fn invoke(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
+    use crate::sys as S;
+    use crate::sys::m as M;
+    let raw_slot = a0 & 0xffff_ffff;
+    let method = (a0 >> 32) as u32;
+    if raw_slot == 0xffff_ffff {
+        return match method {
+            M::CAP_FIND => op(L::CAP_FIND, a1, a2, a3, 0, 0),
+            M::CAP_FIND_NAME => op(L::CAP_FIND_NAME, a1, a2, 0, 0, 0),
+            M::CAP_LAST => op(L::CAP_LAST, 0, 0, 0, 0, 0),
+            M::CAP_COUNT => op(L::CAP_COUNT, 0, 0, 0, 0, 0),
+            M::OBJ_CREATE => op(L::OBJ_CREATE, a1, a2, a3, 0, 0),
+            M::OBJ_DESTROY => op(L::OBJ_DESTROY, a1, 0, 0, 0, 0),
+            M::OBJ_MSG_BADGE => op(L::MSG_BADGE, 0, 0, 0, 0, 0),
+            M::OBJ_MSR => op(L::MSR, a1, a2, a3, 0, 0),
+            M::UNTYPED_CREATE => op(L::UNTYPED_CREATE, a1, 0, 0, 0, 0),
+            M::REGION_CREATE => op(L::REGION_CREATE, a1, a2, a3, 0, 0),
+            M::DEVICE_PLATFORM => op(L::PLATFORM_DEVICE, a1, 0, 0, 0, 0),
+            M::VCPU_CREATE => u64::MAX,
+            M::TCB_THREAD_CREATE => u64::MAX,
+            M::TCB_THREAD_PARK => u64::MAX,
+            M::TCB_THREAD_UNPARK => u64::MAX,
+            M::TCB_SPAWN => op(L::SPAWN, a1, a2, 0, 0, 0),
+            M::TCB_TASK_CREATE => u64::MAX,
+            M::TCB_SPAWN_SUSPEND => op(L::SPAWN_SUSPEND, a1, a2, 0, 0, 0),
+            M::TCB_TASK_START => op(L::TASK_START, a1, 0, 0, 0, 0),
+            M::TCB_TASK_ALIVE => op(L::TASK_ALIVE, a1, 0, 0, 0, 0),
+            M::TCB_TASK_STATE => op(L::TASK_STATE, a1, 0, 0, 0, 0),
+            M::TCB_TASK_KILL => op(L::TASK_KILL, a1, 0, 0, 0, 0),
+            M::TCB_TASK_RESUME => op(L::TASK_RESUME, a1, 0, 0, 0, 0),
+            M::TCB_SET_SUPERVISOR => op(L::SET_SUPERVISOR, a1, a2, 0, 0, 0),
+            M::TCB_FAULT_INFO => u64::MAX,
+            M::TCB_SET_UNIX_SUP => u64::MAX,
+            M::TCB_SUP_GETREGS | M::TCB_SUP_SETREGS | M::TCB_SUP_SET_RET
+            | M::TCB_SUP_READMEM | M::TCB_SUP_WRITEMEM => u64::MAX,
+            M::TCB_MAP_INTO => u64::MAX,
+            M::TCB_SET_PRIORITY => op(L::SET_PRIORITY, a1, a2, 0, 0, 0),
+            M::TCB_SET_SCHED_CONTEXT => u64::MAX,
+            M::TCB_TICKS_RUN => op(L::TICKS_RUN, a1, 0, 0, 0, 0),
+            M::TCB_DISABLE_FPU => u64::MAX,
+            _ => u64::MAX,
+        };
+    }
+    let slot = raw_slot;
+    // Generic capability methods are accepted on any slot.
+    match method {
+        M::CAP_COPY => return op(L::CAP_COPY, slot, a1, a2, a3, 0),
+        M::CAP_COPY_NAMED => return op(L::CAP_COPY_NAMED, slot, a1, a2, a3, 0),
+        M::CAP_DERIVE => return u64::MAX,
+        M::CAP_REVOKE => return u64::MAX,
+        M::CAP_OBJID => return op(L::CAP_OBJID, slot, a1, a2, a3, 0),
+        _ => {}
+    }
+    // Object-kind methods: base-linux tracks kinds in the OBJ table, so dispatch
+    // on the object behind the slot (mirrors the microkernel's cap-kind check).
+    let kind = obj_get(slot).map(|o| o.kind).unwrap_or(0);
+    match (kind, method) {
+        (K_REGION, M::REGION_MAP) => op(L::REGION_MAP, slot, a1, a2, a3, 0),
+        (K_REGION, M::REGION_PHYS) => op(L::REGION_PHYS, slot, a1, a2, a3, 0),
+        (K_REGION, M::REGION_FRAME) => op(L::REGION_FRAME, slot, a1, a2, a3, 0),
+        (K_REGION, M::REGION_PAGES) => op(L::REGION_PAGES, slot, a1, a2, a3, 0),
+        (K_PAGE, M::PAGE_MAP) => op(L::SHARED_MAP, slot, a1, a2, a3, 0),
+        (K_PAGE, M::PAGE_PHYS) => op(L::SHARED_PHYS, slot, a1, a2, a3, 0),
+        (K_NOTIF, M::NOTIF_BIND_IRQ) => op(L::IRQ_BIND, slot, a1, a2, a3, 0),
+        // Device caps are the fake virtio-mmio slot 2 (not in the OBJ table).
+        (_, M::DEVICE_MAP) if slot == 2 => op(L::DEVICE_MAP, slot, a1, a2, a3, 0),
+        _ => u64::MAX,
     }
 }
 

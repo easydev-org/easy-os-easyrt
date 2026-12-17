@@ -13,131 +13,195 @@
 #![allow(dead_code)]
 
 pub mod sys {
-    //! Syscall numbers (mirror of src/idt.rs; ABI v1).
+    //! Syscall numbers — ABI v2 (seL4/Genode-shaped).
+    //!
+    //! 25 core syscalls + a single `INVOKE` capability-invocation entrypoint.
+    //! Object operations are INVOKE methods (see `m` below); the generic cap
+    //! methods (copy/find/...) use a cap slot, and the kernel-root methods
+    //! (task control, object creation, cap-table queries) use `INVOKE_ROOT`.
     pub const LOG: u64 = 1;
     pub const EXIT: u64 = 2;
-    pub const SEND: u64 = 10;
-    pub const RECV: u64 = 11;
-    pub const GRANT: u64 = 12;
-    pub const OBJ_CREATE: u64 = 20;
-    pub const OBJ_DESTROY: u64 = 21;
-    pub const CAP_COUNT: u64 = 22;
-    pub const SHARED_MAP: u64 = 24;
-    pub const PUTS: u64 = 27;
-    pub const CONSOLE_PUT: u64 = 28;
-    pub const CAP_FIND: u64 = 32;
-    pub const CAP_LAST: u64 = 33;
-    pub const SEND_CAPS: u64 = 34;
-    pub const DEVICE_MAP: u64 = 40;
-    pub const SHARED_PHYS: u64 = 41;
-    pub const PLATFORM_DEVICE: u64 = 42;
-    pub const SPAWN: u64 = 50;
-    pub const THREAD_CREATE: u64 = 115;
-    pub const THREAD_PARK: u64 = 116;
-    pub const THREAD_UNPARK: u64 = 117;
-    pub const WAIT: u64 = 51;
-    pub const YIELD: u64 = 52;
-    pub const SLEEP: u64 = 53;
-    pub const SENDV: u64 = 55;
-    pub const RECVV: u64 = 56;
-    pub const PING: u64 = 57;
-    pub const CALL: u64 = 58;
-    pub const CALLV: u64 = 59;
-    pub const REGION_CREATE: u64 = 60;
-    pub const REGION_MAP: u64 = 61;
-    pub const REGION_PHYS: u64 = 62;
-    pub const REGION_FRAME: u64 = 63;
-    pub const REGION_PAGES: u64 = 64;
-    pub const NOTIFY: u64 = 70;
-    pub const WAIT_NOTIFY: u64 = 71;
-    pub const IRQ_BIND: u64 = 72;
-    pub const CAP_DERIVE: u64 = 73;
-    pub const CAP_REVOKE: u64 = 74;
-    pub const CAP_COPY: u64 = 75;
-    pub const CAP_COPY_NAMED: u64 = 127;
-    pub const CAP_FIND_NAME: u64 = 128;
-    // Unix-syscall delegation (issue #4, option A).
-    pub const SET_UNIX_SUP: u64 = 129;  // (tid, notif_slot) -> 1/0
-    pub const SUP_GETREGS: u64 = 130;    // (tid, gpr_idx) -> value
-    pub const SUP_SETREGS: u64 = 131;    // (tid, gpr_idx, value) -> 1/0
-    pub const SUP_SET_RET: u64 = 132;    // (tid, value) -> 1/0
-    pub const SUP_READMEM: u64 = 133;    // (tid, guest_va, buf, len) -> bytes / u64::MAX
-    pub const SUP_WRITEMEM: u64 = 134;   // (tid, guest_va, buf, len) -> bytes / u64::MAX
-    pub const TASK_CREATE: u64 = 80;
-    pub const SET_SUPERVISOR: u64 = 81;
-    pub const FAULT_INFO: u64 = 82;
-    pub const TASK_KILL: u64 = 83;
-    pub const TASK_RESUME: u64 = 84;
-    pub const MAP_INTO: u64 = 85;
-    pub const CAP_OBJID: u64 = 86;
-    pub const MSG_BADGE: u64 = 87;
-    pub const SET_PRIORITY: u64 = 88;
-    pub const REPLY: u64 = 89;
-    pub const UNTYPED_CREATE: u64 = 90;
-    pub const UNTYPED_RETYPE: u64 = 91;
-    pub const TCB_CONFIGURE: u64 = 95;
-    pub const SC_CONFIGURE: u64 = 96;
-    pub const TCB_BIND_RUN: u64 = 97;
-    pub const SELF: u64 = 98;
-    pub const UNMAP_FRAME: u64 = 99;
-    pub const VSPACE_MAP: u64 = 100;
-    pub const VSPACE_UNMAP: u64 = 101;
-    pub const UNTYPED_SPLIT: u64 = 102;
-    pub const RECVV_NB: u64 = 103;
-    pub const VCPU_CREATE: u64 = 104;
-    pub const VCPU_VMWRITE: u64 = 105;
-    pub const VCPU_VMREAD: u64 = 106;
-    pub const VCPU_RUN: u64 = 107;
-    pub const VCPU_EXITINFO: u64 = 108;
-    pub const VCPU_CAPMSR: u64 = 109;
-    pub const VCPU_SETESI: u64 = 110;
-    pub const VCPU_GETGPR: u64 = 111;
-    pub const VCPU_SETGPR: u64 = 112;
-    pub const MSR: u64 = 113;
-    pub const VCPU_TRAPIO: u64 = 114;
-    pub const VCPU_MSR_PASSTHRU: u64 = 118;
-    pub const VCPU_SETMSRSHADOW: u64 = 119;
-    pub const CALL_TIMEOUT: u64 = 120; // (send_ep, reply_ep, word, ticks) -> reply|u64::MAX
-    pub const CALL_STATUS: u64 = 121;  // why the last Call returned: 0 ok, 1 peer-died, 2 timeout
-    pub const TASK_ALIVE: u64 = 122;   // is task rdi alive? -> 1/0 (session liveness)
-    pub const NOTIFY_TRY: u64 = 123;   // non-blocking: take notification slot rdi's pending bits -> bits
-    pub const TASK_STATE: u64 = 124;   // raw task rdi state: 0 unused,1 runnable,2 blocked,3 dead,4 faulted
-    pub const SPAWN_SUSPEND: u64 = 125; // spawn child from ELF but leave STOPPED -> tid
-    pub const TASK_START: u64 = 126;   // release a suspended task rdi -> 1/0
-    pub const TICKS_RUN: u64 = 94;
-    pub const MAP_FRAME: u64 = 92;
+    pub const YIELD: u64 = 3;
+    pub const SLEEP: u64 = 4;
+    pub const SEND: u64 = 5;
+    pub const RECV: u64 = 6;
+    pub const CALL: u64 = 7;
+    pub const REPLY: u64 = 8;
+    pub const REPLY_RECV: u64 = 9;
+    pub const SENDV: u64 = 10;
+    pub const RECVV: u64 = 11;
+    pub const RECVV_NB: u64 = 12;
+    pub const CALL_TIMEOUT: u64 = 13;
+    pub const CALL_STATUS: u64 = 14;
+    pub const NOTIFY: u64 = 15;
+    pub const WAIT_NOTIFY: u64 = 16;
+    pub const NOTIFY_TRY: u64 = 17;
+    pub const SELF: u64 = 18;
+    pub const INVOKE: u64 = 19;
+    pub const PING: u64 = 20;
+    pub const CONSOLE_PUT: u64 = 21;
+    pub const SPAWN: u64 = 22;
+    pub const WAIT: u64 = 23;
+    pub const SEND_CAPS: u64 = 24;
+    pub const CALLV: u64 = 25;
 
-    /// Raw syscall with up to 4 arguments (the 4th via r10).
-    ///
-    /// TWO WORLDS, ONE ABI: on the easyos microkernel this executes `int 0x80`;
-    /// on the `x86_64-unknown-linux-gnu` base-linux target it decodes the SAME
-    /// syscall number and drives the real Linux kernel (see `crate::linux`).
-    /// Raw syscall with up to 4 arguments. Dispatches to the per-architecture
-    /// bare-metal backend (x86_64 `int 0x80` / aarch64 `svc` / riscv64 `ecall`).
+    /// `INVOKE` slot sentinel for methods addressing the caller's own TCB or
+    /// the kernel root (task control, object creation, cap-table queries).
+    pub const INVOKE_ROOT: u64 = 0xffff_ffff;
+
+    /// INVOKE method numbers (mirror of kernel src/syscall.rs).
+    pub mod m {
+        // generic cap methods (any cap slot)
+        pub const CAP_COPY: u32 = 0x1001;
+        pub const CAP_COPY_NAMED: u32 = 0x1002;
+        pub const CAP_DERIVE: u32 = 0x1003;
+        pub const CAP_REVOKE: u32 = 0x1004;
+        pub const CAP_FIND: u32 = 0x1005;
+        pub const CAP_FIND_NAME: u32 = 0x1006;
+        pub const CAP_OBJID: u32 = 0x1007;
+        pub const CAP_LAST: u32 = 0x1008;
+        pub const CAP_COUNT: u32 = 0x1009;
+        // TCB methods (cap = Tcb object)
+        pub const TCB_CONFIGURE: u32 = 10;
+        pub const TCB_BIND_RUN: u32 = 11;
+        // TCB methods (root; target tid is the first argument)
+        pub const TCB_SET_PRIORITY: u32 = 12;
+        pub const TCB_SET_SCHED_CONTEXT: u32 = 13;
+        pub const TCB_TICKS_RUN: u32 = 14;
+        pub const TCB_DISABLE_FPU: u32 = 15;
+        pub const TCB_THREAD_CREATE: u32 = 16;
+        pub const TCB_THREAD_PARK: u32 = 17;
+        pub const TCB_THREAD_UNPARK: u32 = 18;
+        pub const TCB_TASK_CREATE: u32 = 19;
+        pub const TCB_SPAWN_SUSPEND: u32 = 20;
+        pub const TCB_TASK_START: u32 = 21;
+        pub const TCB_TASK_ALIVE: u32 = 22;
+        pub const TCB_TASK_STATE: u32 = 23;
+        pub const TCB_TASK_KILL: u32 = 24;
+        pub const TCB_TASK_RESUME: u32 = 25;
+        pub const TCB_SET_SUPERVISOR: u32 = 26;
+        pub const TCB_FAULT_INFO: u32 = 27;
+        pub const TCB_SET_UNIX_SUP: u32 = 28;
+        pub const TCB_SUP_GETREGS: u32 = 29;
+        pub const TCB_SUP_SETREGS: u32 = 30;
+        pub const TCB_SUP_SET_RET: u32 = 31;
+        pub const TCB_SUP_READMEM: u32 = 32;
+        pub const TCB_SUP_WRITEMEM: u32 = 33;
+        pub const TCB_MAP_INTO: u32 = 34;
+        pub const TCB_SPAWN: u32 = 35;
+        // VSpace
+        pub const VSPACE_MAP: u32 = 10;
+        pub const VSPACE_UNMAP: u32 = 11;
+        // Frame
+        pub const FRAME_MAP: u32 = 10;
+        pub const FRAME_UNMAP: u32 = 11;
+        // Untyped
+        pub const UNTYPED_RETYPE: u32 = 10;
+        pub const UNTYPED_SPLIT: u32 = 11;
+        pub const UNTYPED_CREATE: u32 = 12;
+        // SchedContext
+        pub const SC_CONFIGURE: u32 = 10;
+        // SharedRegion
+        pub const REGION_MAP: u32 = 10;
+        pub const REGION_PHYS: u32 = 11;
+        pub const REGION_FRAME: u32 = 12;
+        pub const REGION_PAGES: u32 = 13;
+        pub const REGION_CREATE: u32 = 14;
+        // SharedPage
+        pub const PAGE_MAP: u32 = 10;
+        pub const PAGE_PHYS: u32 = 11;
+        // Device
+        pub const DEVICE_MAP: u32 = 10;
+        pub const DEVICE_PLATFORM: u32 = 11;
+        // Notification
+        pub const NOTIF_BIND_IRQ: u32 = 10;
+        // Vcpu
+        pub const VCPU_CREATE: u32 = 10;
+        pub const VCPU_VMWRITE: u32 = 11;
+        pub const VCPU_VMREAD: u32 = 12;
+        pub const VCPU_RUN: u32 = 13;
+        pub const VCPU_EXITINFO: u32 = 14;
+        pub const VCPU_CAPMSR: u32 = 15;
+        pub const VCPU_SETESI: u32 = 16;
+        pub const VCPU_GETGPR: u32 = 17;
+        pub const VCPU_SETGPR: u32 = 18;
+        pub const VCPU_TRAPIO: u32 = 19;
+        pub const VCPU_MSR_PASSTHRU: u32 = 20;
+        pub const VCPU_SETMSRSHADOW: u32 = 21;
+        // kernel root methods
+        pub const OBJ_CREATE: u32 = 40;
+        pub const OBJ_DESTROY: u32 = 41;
+        pub const OBJ_MSG_BADGE: u32 = 42;
+        pub const OBJ_MSR: u32 = 43;
+    }
+
+    /// Raw syscall with up to 4 arguments.
     #[cfg(not(target_os = "linux"))]
     #[inline]
     pub unsafe fn raw4(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
         crate::baremetal::raw4(n, a, b, c, d)
     }
 
-    /// Raw syscall with up to 3 arguments. The single unsafe primitive.
+    /// Raw syscall with up to 3 arguments.
     #[cfg(not(target_os = "linux"))]
     #[inline]
     pub unsafe fn raw3(n: u64, a: u64, b: u64, c: u64) -> u64 {
         crate::baremetal::raw3(n, a, b, c)
     }
 
+    /// Raw syscall with up to 5 arguments (ABI v2: a4 in r8 / x4 / a4).
+    #[cfg(not(target_os = "linux"))]
+    #[inline]
+    pub unsafe fn raw5(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
+        crate::baremetal::raw5(n, a, b, c, d, e)
+    }
+
     /// base-linux: same numbers, dispatched to real Linux mechanisms.
     #[cfg(target_os = "linux")]
     #[inline]
     pub unsafe fn raw4(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
-        crate::linux::dispatch(n, a, b, c, d)
+        crate::linux::dispatch(n, a, b, c, d, 0)
     }
     #[cfg(target_os = "linux")]
     #[inline]
     pub unsafe fn raw3(n: u64, a: u64, b: u64, c: u64) -> u64 {
-        crate::linux::dispatch(n, a, b, c, 0)
+        crate::linux::dispatch(n, a, b, c, 0, 0)
     }
+    #[cfg(target_os = "linux")]
+    #[inline]
+    pub unsafe fn raw5(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
+        crate::linux::dispatch(n, a, b, c, d, e)
+    }
+
+    /// Build the `a0` word for an INVOKE on a capability slot.
+    #[inline]
+    pub const fn inv(slot: u64, method: u32) -> u64 {
+        (slot & 0xffff_ffff) | ((method as u64) << 32)
+    }
+    /// Build the `a0` word for an INVOKE root (self/TCB/kernel) method.
+    #[inline]
+    pub const fn inv_root(method: u32) -> u64 {
+        INVOKE_ROOT | ((method as u64) << 32)
+    }
+
+    /// INVOKE with 1..4 arguments after the a0 selector word.
+    ///
+    /// The 5th argument travels in `r8` (x86_64) / `x4` (aarch64) / `a4`
+    /// (riscv64); the kernel's trap shims read it from the saved frame.
+    #[inline]
+    pub unsafe fn invoke(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
+        raw5(INVOKE, a0, a1, a2, a3, a4)
+    }
+    #[inline]
+    pub unsafe fn invoke0(a0: u64) -> u64 { invoke(a0, 0, 0, 0, 0) }
+    #[inline]
+    pub unsafe fn invoke1(a0: u64, a1: u64) -> u64 { invoke(a0, a1, 0, 0, 0) }
+    #[inline]
+    pub unsafe fn invoke2(a0: u64, a1: u64, a2: u64) -> u64 { invoke(a0, a1, a2, 0, 0) }
+    #[inline]
+    pub unsafe fn invoke3(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { invoke(a0, a1, a2, a3, 0) }
+    #[inline]
+    pub unsafe fn invoke4(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 { invoke(a0, a1, a2, a3, a4) }
 }
 
 /// Bare-metal syscall entry per CPU architecture (the only arch-specific code).
@@ -238,73 +302,73 @@ pub fn recvv_nb(ep: u64, out: &mut [u64]) -> usize {
 
 // ---- Virtualization mechanism (drives ring-0 VT-x; all guest policy is ours) ----
 pub fn vcpu_create() -> Option<usize> {
-    let s = unsafe { sys::raw3(sys::VCPU_CREATE, 0, 0, 0) };
+    let s = unsafe { sys::invoke0(sys::inv_root(sys::m::VCPU_CREATE)) };
     if s == u64::MAX { None } else { Some(s as usize) }
 }
 pub fn vcpu_vmwrite(slot: usize, field: u32, value: u64) -> bool {
-    (unsafe { sys::raw3(sys::VCPU_VMWRITE, slot as u64, field as u64, value) }) == 0
+    (unsafe { sys::invoke2(sys::inv(slot as u64, sys::m::VCPU_VMWRITE), field as u64, value) }) == 0
 }
 pub fn vcpu_vmread(slot: usize, field: u32) -> u64 {
-    unsafe { sys::raw3(sys::VCPU_VMREAD, slot as u64, field as u64, 0) }
+    unsafe { sys::invoke1(sys::inv(slot as u64, sys::m::VCPU_VMREAD), field as u64) }
 }
 pub fn vcpu_run(slot: usize) -> u64 {
-    unsafe { sys::raw3(sys::VCPU_RUN, slot as u64, 0, 0) }
+    unsafe { sys::invoke0(sys::inv(slot as u64, sys::m::VCPU_RUN)) }
 }
 pub fn vcpu_exitinfo(slot: usize, which: u64) -> u64 {
-    unsafe { sys::raw3(sys::VCPU_EXITINFO, slot as u64, which, 0) }
+    unsafe { sys::invoke1(sys::inv(slot as u64, sys::m::VCPU_EXITINFO), which) }
 }
 pub fn vcpu_capmsr(slot: usize, msr: u32) -> u64 {
-    unsafe { sys::raw3(sys::VCPU_CAPMSR, slot as u64, msr as u64, 0) }
+    unsafe { sys::invoke1(sys::inv(slot as u64, sys::m::VCPU_CAPMSR), msr as u64) }
 }
-pub fn vcpu_setesi(slot: usize, val: u64) -> bool { (unsafe { sys::raw3(sys::VCPU_SETESI, slot as u64, val, 0) }) == 0 }
+pub fn vcpu_setesi(slot: usize, val: u64) -> bool { (unsafe { sys::invoke1(sys::inv(slot as u64, sys::m::VCPU_SETESI), val) }) == 0 }
 /// Read a guest GPR (idx: Intel order rax,rcx,rdx,rbx,rsp,rbp,rsi,rdi,r8..r15)
 /// captured at the last VM-exit. Pure mechanism.
 pub fn vcpu_getgpr(slot: usize, idx: u64) -> u64 {
-    unsafe { sys::raw3(sys::VCPU_GETGPR, slot as u64, idx, 0) }
+    unsafe { sys::invoke1(sys::inv(slot as u64, sys::m::VCPU_GETGPR), idx) }
 }
 /// Set a guest GPR (loaded at the next VM-entry).
 pub fn vcpu_setgpr(slot: usize, idx: u64, val: u64) {
-    unsafe { sys::raw3(sys::VCPU_SETGPR, slot as u64, idx, val) };
+    unsafe { sys::invoke2(sys::inv(slot as u64, sys::m::VCPU_SETGPR), idx, val) };
 }
 /// Generic host MSR read (mechanism, ring-0 in kernel).
 pub fn msr_read(msr: u32) -> u64 {
-    unsafe { sys::raw3(sys::MSR, 0, msr as u64, 0) }
+    unsafe { sys::invoke2(sys::inv_root(sys::m::OBJ_MSR), 0, msr as u64) }
 }
 /// Generic host MSR write (mechanism).
 pub fn msr_write(msr: u32, val: u64) {
-    unsafe { sys::raw3(sys::MSR, 1, msr as u64, val) };
+    unsafe { sys::invoke2(sys::inv_root(sys::m::OBJ_MSR), 1, (msr as u64) | (val << 32)) };
 }
 /// Trap (or pass) an I/O port in the VMCS I/O bitmap (mechanism).
 pub fn vcpu_trapio(slot: usize, port: u16, trap: bool) {
-    unsafe { sys::raw3(sys::VCPU_TRAPIO, slot as u64, port as u64, trap as u64) };
+    unsafe { sys::invoke2(sys::inv(slot as u64, sys::m::VCPU_TRAPIO), port as u64, trap as u64) };
 }
 /// Stop intercepting `msr` in the VMCS MSR bitmap so L0 virtualizes it natively
 /// (needed for GS_BASE/KERNEL_GS_BASE so the guest's swapgs works).
 pub fn vcpu_msr_passthru(slot: usize, msr: u32) {
-    unsafe { sys::raw3(sys::VCPU_MSR_PASSTHRU, slot as u64, msr as u64, 0) };
+    unsafe { sys::invoke1(sys::inv(slot as u64, sys::m::VCPU_MSR_PASSTHRU), msr as u64) };
 }
 /// Set guest GS/KERNEL_GS/FS base shadow (which: 0=GS,1=KERNEL_GS,2=FS).
 pub fn vcpu_setmsrshadow(slot: usize, which: u32, val: u64) {
-    unsafe { sys::raw3(sys::VCPU_SETMSRSHADOW, slot as u64, which as u64, val) };
+    unsafe { sys::invoke2(sys::inv(slot as u64, sys::m::VCPU_SETMSRSHADOW), which as u64, val) };
 }
 
 
 
 /// Slot of the most recently received transferred capability, or -1.
 pub fn last_cap_slot() -> i64 {
-    (unsafe { sys::raw3(sys::CAP_LAST, 0, 0, 0) }) as i64
+    (unsafe { sys::invoke0(sys::inv_root(sys::m::CAP_LAST)) }) as i64
 }
 
 /// Create an Endpoint object; returns its capability slot, or None.
 pub fn create_endpoint(rights: u8) -> Option<usize> {
-    let s = unsafe { sys::raw3(sys::OBJ_CREATE, 0 /*Endpoint*/, rights as u64, 0) };
+    let s = unsafe { sys::invoke2(sys::inv_root(sys::m::OBJ_CREATE), 0 /*Endpoint*/, rights as u64) };
     if s == u64::MAX { None } else { Some(s as usize) }
 }
 
 /// Create a SharedPage object; returns its capability slot, or None. Map it with
 /// `map_shared` to get a writable/readable view (one 4 KiB frame).
 pub fn create_shared_page(rights: u8) -> Option<usize> {
-    let s = unsafe { sys::raw3(sys::OBJ_CREATE, 1 /*SharedPage*/, rights as u64, 0) };
+    let s = unsafe { sys::invoke2(sys::inv_root(sys::m::OBJ_CREATE), 1 /*SharedPage*/, rights as u64) };
     if s == u64::MAX { None } else { Some(s as usize) }
 }
 
@@ -361,13 +425,13 @@ pub fn call_checked(send_ep: u64, reply_ep: u64, word: u64, timeout_ticks: u64) 
 /// Is task `tid` still alive? A server uses this to reap a per-client session whose
 /// client crashed without sending CLOSE (no leaked session slots).
 pub fn task_alive(tid: usize) -> bool {
-    (unsafe { sys::raw3(sys::TASK_ALIVE, tid as u64, 0, 0) }) == 1
+    (unsafe { sys::invoke1(sys::inv_root(sys::m::TCB_TASK_ALIVE), tid as u64) }) == 1
 }
 
 /// Raw task state: 0 unused, 1 runnable, 2 blocked, 3 dead, 4 faulted. A supervisor
 /// uses this to tell a faulted (restartable) service from a cleanly-dead one.
 pub fn task_state(tid: usize) -> u8 {
-    (unsafe { sys::raw3(sys::TASK_STATE, tid as u64, 0, 0) }) as u8
+    (unsafe { sys::invoke1(sys::inv_root(sys::m::TCB_TASK_STATE), tid as u64) }) as u8
 }
 pub const TASK_UNUSED: u8 = 0;
 pub const TASK_RUNNABLE: u8 = 1;
@@ -399,26 +463,26 @@ pub fn reply(word: u64) -> bool {
 /// Create `pages` pages of untyped memory; returns a cap slot to the region
 /// (READ|WRITE|GRANT). Carve frames from it with `untyped_retype_frame`.
 pub fn untyped_create(pages: u64) -> Option<usize> {
-    let r = unsafe { sys::raw3(sys::UNTYPED_CREATE, pages, 0, 0) };
+    let r = unsafe { sys::invoke1(sys::inv_root(sys::m::UNTYPED_CREATE), pages) };
     if r == u64::MAX { None } else { Some(r as usize) }
 }
 
 /// Carve a 4 KiB Frame from untyped `untyped_slot` at byte `offset`; returns a
 /// Frame cap slot (map it with `map_frame`).
 pub fn untyped_retype_frame(untyped_slot: usize, offset: u64) -> Option<usize> {
-    let r = unsafe { sys::raw3(sys::UNTYPED_RETYPE, untyped_slot as u64, offset, 0) };
+    let r = unsafe { sys::invoke2(sys::inv(untyped_slot as u64, sys::m::UNTYPED_RETYPE), offset, 0) };
     if r == u64::MAX { None } else { Some(r as usize) }
 }
 
 /// Retype a first-class TCB object (type=1) from untyped at `offset`.
 pub fn untyped_retype_tcb(untyped_slot: usize, offset: u64) -> Option<usize> {
-    let r = unsafe { sys::raw4(sys::UNTYPED_RETYPE, untyped_slot as u64, offset, 1, 0) };
+    let r = unsafe { sys::invoke2(sys::inv(untyped_slot as u64, sys::m::UNTYPED_RETYPE), offset, 1) };
     if r == u64::MAX { None } else { Some(r as usize) }
 }
 
 /// Retype a first-class SchedContext object (type=2) from untyped at `offset`.
 pub fn untyped_retype_sched_context(untyped_slot: usize, offset: u64) -> Option<usize> {
-    let r = unsafe { sys::raw4(sys::UNTYPED_RETYPE, untyped_slot as u64, offset, 2, 0) };
+    let r = unsafe { sys::invoke2(sys::inv(untyped_slot as u64, sys::m::UNTYPED_RETYPE), offset, 2) };
     if r == u64::MAX { None } else { Some(r as usize) }
 }
 
@@ -426,40 +490,40 @@ pub fn untyped_retype_sched_context(untyped_slot: usize, offset: u64) -> Option<
 /// `pages` pages at byte `offset`. Returns the child untyped cap slot. Pages are
 /// returned to the parent when the child is destroyed.
 pub fn untyped_split(parent_slot: usize, offset: u64, pages: u64) -> Option<usize> {
-    let r = unsafe { sys::raw3(sys::UNTYPED_SPLIT, parent_slot as u64, offset, pages) };
+    let r = unsafe { sys::invoke2(sys::inv(parent_slot as u64, sys::m::UNTYPED_SPLIT), offset, pages) };
     if r == u64::MAX { None } else { Some(r as usize) }
 }
 
 /// Retype a first-class VSpace object (type=3) from untyped at `offset`.
 pub fn untyped_retype_vspace(untyped_slot: usize, offset: u64) -> Option<usize> {
-    let r = unsafe { sys::raw4(sys::UNTYPED_RETYPE, untyped_slot as u64, offset, 3, 0) };
+    let r = unsafe { sys::invoke2(sys::inv(untyped_slot as u64, sys::m::UNTYPED_RETYPE), offset, 3) };
     if r == u64::MAX { None } else { Some(r as usize) }
 }
 
 /// Map a Frame cap into a VSpace object at `vaddr` (through the VSpace cap).
 pub fn vspace_map(vspace_slot: usize, frame_slot: usize, vaddr: u64) -> bool {
-    (unsafe { sys::raw3(sys::VSPACE_MAP, vspace_slot as u64, frame_slot as u64, vaddr) }) == 0
+    (unsafe { sys::invoke2(sys::inv(vspace_slot as u64, sys::m::VSPACE_MAP), frame_slot as u64, vaddr) }) == 0
 }
 
 /// Unmap a Frame cap's page from a VSpace object; returns cleared-mapping count.
 pub fn vspace_unmap(vspace_slot: usize, frame_slot: usize) -> u64 {
-    unsafe { sys::raw3(sys::VSPACE_UNMAP, vspace_slot as u64, frame_slot as u64, 0) }
+    unsafe { sys::invoke1(sys::inv(vspace_slot as u64, sys::m::VSPACE_UNMAP), frame_slot as u64) }
 }
 
 /// Configure a retyped TCB object with its entry point and stack top.
 pub fn tcb_configure(tcb_slot: usize, entry: u64, stack: u64) -> bool {
-    (unsafe { sys::raw3(sys::TCB_CONFIGURE, tcb_slot as u64, entry, stack) }) == 0
+    (unsafe { sys::invoke2(sys::inv(tcb_slot as u64, sys::m::TCB_CONFIGURE), entry, stack) }) == 0
 }
 
 /// Configure a retyped SchedContext object with budget/period (ticks).
 pub fn sc_configure(sc_slot: usize, budget: u64, period: u64) -> bool {
-    (unsafe { sys::raw3(sys::SC_CONFIGURE, sc_slot as u64, budget, period) }) == 0
+    (unsafe { sys::invoke2(sys::inv(sc_slot as u64, sys::m::SC_CONFIGURE), budget, period) }) == 0
 }
 
 /// Bind a retyped TCB + SchedContext to task `target` (applies the SC's
 /// budget/period to it). Returns true on success.
 pub fn tcb_bind_run(tcb_slot: usize, sc_slot: usize, target: usize) -> bool {
-    (unsafe { sys::raw3(sys::TCB_BIND_RUN, tcb_slot as u64, sc_slot as u64, target as u64) }) == 0
+    (unsafe { sys::invoke2(sys::inv(tcb_slot as u64, sys::m::TCB_BIND_RUN), sc_slot as u64, target as u64) }) == 0
 }
 
 /// This task's own id.
@@ -469,14 +533,14 @@ pub fn self_tid() -> u64 {
 
 /// Map a Frame cap into this task; returns the VA (page-aligned), or None.
 pub fn map_frame(frame_slot: usize) -> Option<usize> {
-    let r = unsafe { sys::raw3(sys::MAP_FRAME, frame_slot as u64, 0, 0) };
+    let r = unsafe { sys::invoke0(sys::inv(frame_slot as u64, sys::m::FRAME_MAP)) };
     if r == u64::MAX || r == 0 { None } else { Some(r as usize) }
 }
 
 /// Unmap a Frame cap's physical page from this task (VSpace unmap); returns the
 /// number of mappings cleared, or u64::MAX on error.
 pub fn unmap_frame(frame_slot: usize) -> u64 {
-    unsafe { sys::raw3(sys::UNMAP_FRAME, frame_slot as u64, 0, 0) }
+    unsafe { sys::invoke0(sys::inv(frame_slot as u64, sys::m::FRAME_UNMAP)) }
 }
 
 /// Carve a SharedRegion of `pages` pages from untyped `untyped_slot` at byte
@@ -484,14 +548,14 @@ pub fn unmap_frame(frame_slot: usize) -> u64 {
 /// slot. This is the untyped-backed form of region creation.
 pub fn region_create_from_untyped(untyped_slot: usize, offset: u64, pages: u64) -> Option<usize> {
     let r = unsafe {
-        sys::raw4(sys::REGION_CREATE, pages, untyped_slot as u64, offset, 0)
+        sys::invoke3(sys::inv_root(sys::m::REGION_CREATE), pages, untyped_slot as u64, offset)
     };
     if r == u64::MAX { None } else { Some(r as usize) }
 }
 
 /// Map the shared page behind `cap_slot`; returns the base address, or None.
 pub fn map_shared(cap_slot: usize) -> Option<usize> {
-    let va = unsafe { sys::raw3(sys::SHARED_MAP, cap_slot as u64, 0, 0) };
+    let va = unsafe { sys::invoke0(sys::inv(cap_slot as u64, sys::m::PAGE_MAP)) };
     if va == u64::MAX || va == 0 {
         None
     } else {
@@ -501,7 +565,7 @@ pub fn map_shared(cap_slot: usize) -> Option<usize> {
 
 /// Map a SharedRegion capability `cap_slot` into this task; returns its base VA.
 pub fn region_map(cap_slot: usize) -> Option<usize> {
-    let va = unsafe { sys::raw3(sys::REGION_MAP, cap_slot as u64, 0, 0) };
+    let va = unsafe { sys::invoke0(sys::inv(cap_slot as u64, sys::m::REGION_MAP)) };
     if va == u64::MAX || va == 0 {
         None
     } else {
@@ -512,39 +576,39 @@ pub fn region_map(cap_slot: usize) -> Option<usize> {
 /// Mint a Device capability for virtio-mmio slot `slot` into this task; returns
 /// the cap slot, or None.
 pub fn platform_device(slot: u64) -> Option<usize> {
-    let s = unsafe { sys::raw3(sys::PLATFORM_DEVICE, slot, 0, 0) };
+    let s = unsafe { sys::invoke1(sys::inv_root(sys::m::DEVICE_PLATFORM), slot) };
     if s == u64::MAX { None } else { Some(s as usize) }
 }
 
 /// Map a Device capability's MMIO window into this task; returns the base VA.
 pub fn device_map(cap_slot: usize) -> Option<usize> {
-    let va = unsafe { sys::raw3(sys::DEVICE_MAP, cap_slot as u64, 0, 0) };
+    let va = unsafe { sys::invoke0(sys::inv(cap_slot as u64, sys::m::DEVICE_MAP)) };
     if va == u64::MAX || va == 0 { None } else { Some(va as usize) }
 }
 
 /// Physical base of a SharedPage/Region capability `cap_slot` (for DMA); returns
 /// 0 on failure.
 pub fn shared_phys(cap_slot: usize) -> u64 {
-    unsafe { sys::raw3(sys::SHARED_PHYS, cap_slot as u64, 0, 0) }
+    unsafe { sys::invoke0(sys::inv(cap_slot as u64, sys::m::PAGE_PHYS)) }
 }
 
 /// Physical base of a SharedRegion capability `cap_slot` (for DMA); returns 0 on
 /// failure.
 pub fn region_phys(cap_slot: usize) -> u64 {
-    unsafe { sys::raw3(sys::REGION_PHYS, cap_slot as u64, 0, 0) }
+    unsafe { sys::invoke0(sys::inv(cap_slot as u64, sys::m::REGION_PHYS)) }
 }
 
 /// Host-physical address of page `p` of a SharedRegion capability. Uniform for
 /// contiguous and non-contiguous (scatter) regions — lets a VMM build a page-level
 /// EPT over a guest RAM region that is not physically contiguous (issue #1).
 pub fn region_frame(cap_slot: usize, p: usize) -> u64 {
-    unsafe { sys::raw3(sys::REGION_FRAME, cap_slot as u64, p as u64, 0) }
+    unsafe { sys::invoke1(sys::inv(cap_slot as u64, sys::m::REGION_FRAME), p as u64) }
 }
 
 /// Number of 4 KiB pages in a SharedRegion capability (`cap_slot`), or 0 on
 /// error. Lets a VMM size its EPT to the actual guest-RAM region it was granted.
 pub fn region_pages(cap_slot: usize) -> usize {
-    unsafe { sys::raw3(sys::REGION_PAGES, cap_slot as u64, 0, 0) as usize }
+    unsafe { sys::invoke0(sys::inv(cap_slot as u64, sys::m::REGION_PAGES)) as usize }
 }
 
 /// Create a shared region that does NOT require a physically contiguous run: the
@@ -552,7 +616,7 @@ pub fn region_pages(cap_slot: usize) -> usize {
 /// Returns the region cap slot, or None.
 pub fn region_create_scatter(pages: u64) -> Option<usize> {
     if pages == 0 { return None; }
-    let r = unsafe { sys::raw4(sys::REGION_CREATE, pages, u64::MAX, 0, 0) };
+    let r = unsafe { sys::invoke3(sys::inv_root(sys::m::REGION_CREATE), pages, u64::MAX, 0) };
     if r == u64::MAX { None } else { Some(r as usize) }
 }
 
@@ -626,7 +690,7 @@ impl SharedPage {
 
 /// Spawn a child from an ELF image in this task's memory. Returns child tid.
 pub fn spawn(image: &[u8]) -> Option<usize> {
-    let t = unsafe { sys::raw3(sys::SPAWN, image.as_ptr() as u64, image.len() as u64, 0) };
+    let t = unsafe { sys::invoke2(sys::inv_root(sys::m::TCB_SPAWN), image.as_ptr() as u64, image.len() as u64) };
     if t == u64::MAX {
         None
     } else {
@@ -640,13 +704,13 @@ pub fn spawn(image: &[u8]) -> Option<usize> {
 /// child before it runs — eliminating the boot race where a child executes before
 /// its capabilities are granted.
 pub fn spawn_suspended(image: &[u8]) -> Option<usize> {
-    let t = unsafe { sys::raw3(sys::SPAWN_SUSPEND, image.as_ptr() as u64, image.len() as u64, 0) };
+    let t = unsafe { sys::invoke2(sys::inv_root(sys::m::TCB_SPAWN_SUSPEND), image.as_ptr() as u64, image.len() as u64) };
     if t == u64::MAX { None } else { Some(t as usize) }
 }
 
 /// Release a suspended task so it starts running. Returns true if it was suspended.
 pub fn start_task(tid: usize) -> bool {
-    (unsafe { sys::raw3(sys::TASK_START, tid as u64, 0, 0) }) == 1
+    (unsafe { sys::invoke1(sys::inv_root(sys::m::TCB_TASK_START), tid as u64) }) == 1
 }
 
 // ---- Unix-syscall delegation (issue #4, option A) -------------------------
@@ -659,12 +723,12 @@ pub fn start_task(tid: usize) -> bool {
 /// Mark `tid` as a delegated Unix guest supervised by the caller, delivering a
 /// notification on the caller's `notif_slot` for each guest syscall.
 pub fn set_unix_sup(tid: usize, notif_slot: usize) -> bool {
-    (unsafe { sys::raw3(sys::SET_UNIX_SUP, tid as u64, notif_slot as u64, 0) }) == 1
+    (unsafe { sys::invoke2(sys::inv_root(sys::m::TCB_SET_UNIX_SUP), tid as u64, notif_slot as u64) }) == 1
 }
 
 /// Read GPR `idx` of a parked Unix guest (returns u64::MAX if not parked).
 pub fn sup_getregs(tid: usize, idx: usize) -> u64 {
-    unsafe { sys::raw3(sys::SUP_GETREGS, tid as u64, idx as u64, 0) }
+    unsafe { sys::invoke2(sys::inv_root(sys::m::TCB_SUP_GETREGS), tid as u64, idx as u64) }
 }
 
 /// Convenience: read GPR `idx` as Option (None when the guest isn't parked).
@@ -675,27 +739,27 @@ pub fn sup_getregs_opt(tid: usize, idx: usize) -> Option<u64> {
 
 /// Write GPR `idx` of a parked Unix guest (does not resume it).
 pub fn sup_setregs(tid: usize, idx: usize, val: u64) -> bool {
-    (unsafe { sys::raw3(sys::SUP_SETREGS, tid as u64, idx as u64, val) }) == 1
+    (unsafe { sys::invoke3(sys::inv_root(sys::m::TCB_SUP_SETREGS), tid as u64, idx as u64, val) }) == 1
 }
 
 /// Set the guest's return register (arch rax/a0), advance its saved RIP past the
 /// syscall instruction, and resume it.
 pub fn sup_set_ret(tid: usize, val: u64) -> bool {
-    (unsafe { sys::raw3(sys::SUP_SET_RET, tid as u64, val, 0) }) == 1
+    (unsafe { sys::invoke2(sys::inv_root(sys::m::TCB_SUP_SET_RET), tid as u64, val) }) == 1
 }
 
 /// Copy `buf.len()` bytes from guest `tid`'s address space at `guest_va` into `buf`.
 /// Returns the byte count, or None if a guest page is unmapped. Lets a supervisor
 /// read a parked guest's write()/openat() buffers across address spaces.
 pub fn sup_readmem(tid: usize, guest_va: u64, buf: &mut [u8]) -> Option<usize> {
-    let r = unsafe { sys::raw4(sys::SUP_READMEM, tid as u64, guest_va, buf.as_mut_ptr() as u64, buf.len() as u64) };
+    let r = unsafe { sys::invoke4(sys::inv_root(sys::m::TCB_SUP_READMEM), tid as u64, guest_va, buf.as_mut_ptr() as u64, buf.len() as u64) };
     if r == u64::MAX { None } else { Some(r as usize) }
 }
 
 /// Copy `buf` into guest `tid`'s address space at `guest_va` (e.g. deliver a
 /// read() result). Returns the byte count, or None on an unmapped guest page.
 pub fn sup_writemem(tid: usize, guest_va: u64, buf: &[u8]) -> Option<usize> {
-    let r = unsafe { sys::raw4(sys::SUP_WRITEMEM, tid as u64, guest_va, buf.as_ptr() as u64, buf.len() as u64) };
+    let r = unsafe { sys::invoke4(sys::inv_root(sys::m::TCB_SUP_WRITEMEM), tid as u64, guest_va, buf.as_ptr() as u64, buf.len() as u64) };
     if r == u64::MAX { None } else { Some(r as usize) }
 }
 
@@ -726,19 +790,19 @@ pub mod unix_reg {
 /// `entry` is an `extern "C" fn(arg: u64)`; the new thread gets an independent
 /// user stack at `stack_top`. Returns the new tid, or None.
 pub fn thread_create(entry: u64, stack_top: u64, arg: u64) -> Option<usize> {
-    let r = unsafe { sys::raw3(sys::THREAD_CREATE, entry, stack_top, arg) };
+    let r = unsafe { sys::invoke3(sys::inv_root(sys::m::TCB_THREAD_CREATE), entry, stack_top, arg) };
     if r == u64::MAX { None } else { Some(r as usize) }
 }
 
 /// Block the current thread until another thread calls thread_unpark on it.
 /// Lost-wakeup-safe: an unpark that arrived earlier makes this return at once.
 pub fn thread_park() {
-    unsafe { sys::raw3(sys::THREAD_PARK, 0, 0, 0) };
+    unsafe { sys::invoke0(sys::inv_root(sys::m::TCB_THREAD_PARK)) };
 }
 
 /// Wake thread `tid` (if parked, wake it; else latch a pending unpark).
 pub fn thread_unpark(tid: usize) -> bool {
-    (unsafe { sys::raw3(sys::THREAD_UNPARK, tid as u64, 0, 0) }) != u64::MAX
+    (unsafe { sys::invoke1(sys::inv_root(sys::m::TCB_THREAD_UNPARK), tid as u64) }) != u64::MAX
 }
 
 pub fn wait(tid: usize) -> i64 {
@@ -747,18 +811,18 @@ pub fn wait(tid: usize) -> i64 {
 
 /// Number of capabilities this task holds.
 pub fn cap_count() -> u64 {
-    unsafe { sys::raw3(sys::CAP_COUNT, 0, 0, 0) }
+    unsafe { sys::invoke0(sys::inv_root(sys::m::CAP_COUNT)) }
 }
 
 /// Create a Notification object; returns its capability slot, or None.
 pub fn create_notification(rights: u8) -> Option<usize> {
-    let s = unsafe { sys::raw3(sys::OBJ_CREATE, 5 /*Notification type*/, rights as u64, 0) };
+    let s = unsafe { sys::invoke2(sys::inv_root(sys::m::OBJ_CREATE), 5 /*Notification type*/, rights as u64) };
     if s == u64::MAX { None } else { Some(s as usize) }
 }
 
 /// Bind IRQ `irq` to the notification capability in `notif_slot`. Returns success.
 pub fn irq_bind(notif_slot: usize, irq: u8) -> bool {
-    (unsafe { sys::raw3(sys::IRQ_BIND, notif_slot as u64, irq as u64, 0) }) == 0
+    (unsafe { sys::invoke1(sys::inv(notif_slot as u64, sys::m::NOTIF_BIND_IRQ), irq as u64) }) == 0
 }
 
 /// Block until the notification in `notif_slot` is signaled; returns the pending
@@ -776,7 +840,7 @@ pub fn notify_bits(notif_slot: usize, bits: u64) -> bool {
 /// (or None). Wait on it with `wait_notify`, bind an IRQ with `irq_bind`, or make
 /// it the fault-delivery channel with `set_supervisor`.
 pub fn create_fault_notification(rights: u8) -> Option<usize> {
-    let s = unsafe { sys::raw3(sys::OBJ_CREATE, 5 /*Notification*/, rights as u64, 0) };
+    let s = unsafe { sys::invoke2(sys::inv_root(sys::m::OBJ_CREATE), 5 /*Notification*/, rights as u64) };
     if s == u64::MAX { None } else { Some(s as usize) }
 }
 
@@ -785,32 +849,32 @@ pub fn create_fault_notification(rights: u8) -> Option<usize> {
 /// and signals this notification, and the caller inspects/kills/resumes it.
 /// Returns true on success.
 pub fn set_supervisor(child: usize, notif_slot: usize) -> bool {
-    (unsafe { sys::raw3(sys::SET_SUPERVISOR, child as u64, notif_slot as u64, 0) }) == 0
+    (unsafe { sys::invoke2(sys::inv_root(sys::m::TCB_SET_SUPERVISOR), child as u64, notif_slot as u64) }) == 0
 }
 
 /// Fault info of a parked task: (addr, rip, err), or None if not faulted.
 pub fn fault_info(tid: usize) -> Option<(u64, u64, u64)> {
     let mut out = [0u64; 3];
-    let r = unsafe { sys::raw3(sys::FAULT_INFO, tid as u64, out.as_mut_ptr() as u64, 0) };
+    let r = unsafe { sys::invoke2(sys::inv_root(sys::m::TCB_FAULT_INFO), tid as u64, out.as_mut_ptr() as u64) };
     if r == 1 { Some((out[0], out[1], out[2])) } else { None }
 }
 
 /// Kill task `tid` (supervisor action). Returns true if it was live.
 pub fn task_kill(tid: usize) -> bool {
-    (unsafe { sys::raw3(sys::TASK_KILL, tid as u64, 0, 0) }) == 0
+    (unsafe { sys::invoke1(sys::inv_root(sys::m::TCB_TASK_KILL), tid as u64) }) == 0
 }
 
 /// Resume a parked (faulted) task `tid`, restarting it at the faulting
 /// instruction. Returns true if it was faulted.
 pub fn task_resume(tid: usize) -> bool {
-    (unsafe { sys::raw3(sys::TASK_RESUME, tid as u64, 0, 0) }) == 0
+    (unsafe { sys::invoke1(sys::inv_root(sys::m::TCB_TASK_RESUME), tid as u64) }) == 0
 }
 
 /// Map the caller's SharedPage (capability `page_slot`) into task `tid` at virtual
 /// address `va` (page-aligned). Zero-copy fix-up a fault supervisor performs before
 /// resuming a faulted child. Returns the VA, or None.
 pub fn map_into(tid: usize, page_slot: usize, va: u64) -> Option<u64> {
-    let r = unsafe { sys::raw3(sys::MAP_INTO, tid as u64, page_slot as u64, va) };
+    let r = unsafe { sys::invoke3(sys::inv_root(sys::m::TCB_MAP_INTO), tid as u64, page_slot as u64, va) };
     if r == u64::MAX { None } else { Some(r) }
 }
 
@@ -942,21 +1006,21 @@ pub fn build_startup_page(argv: &[&[u8]], env: &[&[u8]], handles: &[u64]) -> Opt
 /// The object id behind a capability slot (e.g. an Endpoint id you can send to
 /// with `send`/`recv`). Returns None for slots without a backing object.
 pub fn cap_objid(cap_slot: usize) -> Option<u64> {
-    let r = unsafe { sys::raw3(sys::CAP_OBJID, cap_slot as u64, 0, 0) };
+    let r = unsafe { sys::invoke0(sys::inv(cap_slot as u64, sys::m::CAP_OBJID)) };
     if r == u64::MAX { None } else { Some(r) }
 }
 
 /// Destroy the object with `objid` (revokes all caps to it). Returns the number
 /// of capabilities revoked. Used to reclaim untyped-carved objects.
 pub fn obj_destroy(objid: u64) -> u64 {
-    unsafe { sys::raw3(sys::OBJ_DESTROY, objid, 0, 0) }
+    unsafe { sys::invoke1(sys::inv_root(sys::m::OBJ_DESTROY), objid) }
 }
 
 /// Badge of the sender of the most recently received message. Lets one server
 /// endpoint demultiplex many clients (each client holds a distinctly-badged cap
 /// to the same endpoint).
 pub fn msg_badge() -> u64 {
-    unsafe { sys::raw3(sys::MSG_BADGE, 0, 0, 0) }
+    unsafe { sys::invoke0(sys::inv_root(sys::m::OBJ_MSG_BADGE)) }
 }
 
 /// Cap-kind tags for `cap_find`.
@@ -981,7 +1045,7 @@ pub fn find_cap_kind(tag: u64) -> Option<usize> {
 /// Services must resolve caps BY NAME () or, for singletons,
 /// .
 pub fn find_cap_nth(tag: u64, nth: usize) -> Option<usize> {
-    let r = unsafe { sys::raw3(sys::CAP_FIND, tag, u64::MAX, nth as u64) };
+    let r = unsafe { sys::invoke3(sys::inv_root(sys::m::CAP_FIND), tag, u64::MAX, nth as u64) };
     if r == u64::MAX { None } else { Some(r as usize) }
 }
 /// Convenience: first Device cap (MMIO window) held by this task.
@@ -1010,13 +1074,13 @@ pub const CAP_RECV: u8 = 1 << 4;
 /// Find a capability slot of the given kind tag, optionally matching an object id
 /// (`u64::MAX` = any). Returns the slot, or None.
 pub fn cap_find(tag: u64, id: u64) -> Option<u64> {
-    let r = unsafe { sys::raw3(sys::CAP_FIND, tag, id, 0) };
+    let r = unsafe { sys::invoke3(sys::inv_root(sys::m::CAP_FIND), tag, id, 0) };
     if r == u64::MAX { None } else { Some(r) }
 }
 
 /// Set task `tid`'s scheduling priority (0 = highest). Returns true on success.
 pub fn set_priority(tid: usize, prio: u8) -> bool {
-    (unsafe { sys::raw3(sys::SET_PRIORITY, tid as u64, prio as u64, 0) }) == 0
+    (unsafe { sys::invoke2(sys::inv_root(sys::m::TCB_SET_PRIORITY), tid as u64, prio as u64) }) == 0
 }
 
 /// Copy (grant) our capability `src_slot` to task `target` with `rights` bits,
@@ -1024,7 +1088,7 @@ pub fn set_priority(tid: usize, prio: u8) -> bool {
 /// GRANT (seL4 rule) and rights ⊆ source. Lets a userspace init hand services
 /// the capabilities they need.
 pub fn cap_copy(src_slot: usize, target: usize, rights: u8) -> Option<usize> {
-    let r = unsafe { sys::raw3(sys::CAP_COPY, src_slot as u64, target as u64, rights as u64) };
+    let r = unsafe { sys::invoke2(sys::inv(src_slot as u64, sys::m::CAP_COPY), target as u64, rights as u64) };
     if r == u64::MAX { None } else { Some(r as usize) }
 }
 
@@ -1033,7 +1097,7 @@ pub fn cap_copy(src_slot: usize, target: usize, rights: u8) -> Option<usize> {
 /// ORDER (no ordinals). Rights (low 32) and the name-hash (high 32) ride in one word.
 pub fn cap_copy_named(src_slot: usize, target: usize, rights: u8, name: &[u8]) -> Option<usize> {
     let h = name_hash(name);
-    let r = unsafe { sys::raw3(sys::CAP_COPY_NAMED, src_slot as u64, target as u64, (rights as u64) | (h << 32)) };
+    let r = unsafe { sys::invoke2(sys::inv(src_slot as u64, sys::m::CAP_COPY_NAMED), target as u64, (rights as u64) | (h << 32)) };
     if r == u64::MAX { None } else { Some(r as usize) }
 }
 
@@ -1056,7 +1120,7 @@ pub const fn name_hash(name: &[u8]) -> u64 {
 /// name. Enables arbitrary grant reordering without breaking anyone.
 pub fn endpoint_named(name: &[u8]) -> Option<u64> {
     let h = name_hash(name);
-    let r = unsafe { sys::raw4(sys::CAP_FIND_NAME, 0 /*Endpoint*/, h, 0, 0) };
+    let r = unsafe { sys::invoke2(sys::inv_root(sys::m::CAP_FIND_NAME), 0 /*Endpoint*/, h) };
     if r == u64::MAX { return None; }
     cap_objid(r as usize)
 }
@@ -1066,7 +1130,7 @@ pub fn endpoint_named(name: &[u8]) -> Option<u64> {
 /// endpoint to workers). `kind_tag`: 0=Endpoint, 1=SharedPage, 3=Region, 4=Notif, 5=Device.
 pub fn cap_slot_named(kind_tag: u64, name: &[u8]) -> Option<usize> {
     let h = name_hash(name);
-    let r = unsafe { sys::raw4(sys::CAP_FIND_NAME, kind_tag, h, 0, 0) };
+    let r = unsafe { sys::invoke2(sys::inv_root(sys::m::CAP_FIND_NAME), kind_tag, h) };
     if r == u64::MAX { None } else { Some(r as usize) }
 }
 
