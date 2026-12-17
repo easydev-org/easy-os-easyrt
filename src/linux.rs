@@ -894,10 +894,9 @@ unsafe fn invoke(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
             M::TCB_TASK_RESUME => op(L::TASK_RESUME, a1, 0, 0, 0, 0),
             M::TCB_SET_SUPERVISOR => op(L::SET_SUPERVISOR, a1, a2, 0, 0, 0),
             M::TCB_FAULT_INFO => u64::MAX,
-            M::TCB_SET_UNIX_SUP => u64::MAX,
-            M::TCB_SUP_GETREGS | M::TCB_SUP_SETREGS | M::TCB_SUP_SET_RET
-            | M::TCB_SUP_READMEM | M::TCB_SUP_WRITEMEM => u64::MAX,
             M::TCB_MAP_INTO => u64::MAX,
+            M::TCB_CREATE | M::TCB_SET_TRAP_FRAME | M::TCB_SET_HANDLER
+            | M::TCB_SET_TLS | M::TCB_RESUME | M::TCB_SET_SPACE => u64::MAX,
             M::TCB_SET_PRIORITY => op(L::SET_PRIORITY, a1, a2, 0, 0, 0),
             M::TCB_SET_SCHED_CONTEXT => u64::MAX,
             M::TCB_TICKS_RUN => op(L::TICKS_RUN, a1, 0, 0, 0, 0),

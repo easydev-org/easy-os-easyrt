@@ -81,17 +81,20 @@ pub mod sys {
         pub const TCB_TASK_RESUME: u32 = 25;
         pub const TCB_SET_SUPERVISOR: u32 = 26;
         pub const TCB_FAULT_INFO: u32 = 27;
-        pub const TCB_SET_UNIX_SUP: u32 = 28;
-        pub const TCB_SUP_GETREGS: u32 = 29;
-        pub const TCB_SUP_SETREGS: u32 = 30;
-        pub const TCB_SUP_SET_RET: u32 = 31;
-        pub const TCB_SUP_READMEM: u32 = 32;
-        pub const TCB_SUP_WRITEMEM: u32 = 33;
         pub const TCB_MAP_INTO: u32 = 34;
         pub const TCB_SPAWN: u32 = 35;
+        // seL4-style minimal task/delegation mechanism
+        pub const TCB_CREATE: u32 = 50;
+        pub const TCB_SET_TRAP_FRAME: u32 = 51;
+        pub const TCB_SET_HANDLER: u32 = 52;
+        pub const TCB_SET_TLS: u32 = 53;
+        pub const TCB_RESUME: u32 = 54;
+        pub const TCB_SET_SPACE: u32 = 55;
         // VSpace
         pub const VSPACE_MAP: u32 = 10;
         pub const VSPACE_UNMAP: u32 = 11;
+        pub const VSPACE_PROTECT: u32 = 12;
+        pub const VSPACE_UNMAP_FRAME: u32 = 13;
         // Frame
         pub const FRAME_MAP: u32 = 10;
         pub const FRAME_UNMAP: u32 = 11;
@@ -713,54 +716,112 @@ pub fn start_task(tid: usize) -> bool {
     (unsafe { sys::invoke1(sys::inv_root(sys::m::TCB_TASK_START), tid as u64) }) == 1
 }
 
-// ---- Unix-syscall delegation (issue #4, option A) -------------------------
-// A supervisor marks a guest, then services the guest's Unix `int 0x80`/`syscall`
-// by translating (nr, args) and writing back the result. The guest is parked in
-// ST_LINUX_SYSCALL on each syscall; wait on the supervisor notification, read the
-// guest's GPRs, translate, then sup_set_ret to resume. GPR indices are arch-defined
-// (see kernel arch::LINUX_* and `unix_reg` below).
+// ---- Shared trap-frame delegation (seL4-style handler model) ----------------
+// A task with a bound trap-frame Frame (TCB.SetTrapFrame) has its syscalls and
+// faults delegated: the kernel writes the arch TrapFrame + an event header into
+// that page, parks the task, and signals the handler notification
+// (TCB.SetHandler). The handler maps the same Frame, edits registers in place,
+// and resumes the task via TCB.Resume. No per-register syscalls, no cross-space
+// memory copy: the handler owns the page and maps guest frames with VSpace.Map.
 
-/// Mark `tid` as a delegated Unix guest supervised by the caller, delivering a
-/// notification on the caller's `notif_slot` for each guest syscall.
-pub fn set_unix_sup(tid: usize, notif_slot: usize) -> bool {
-    (unsafe { sys::invoke2(sys::inv_root(sys::m::TCB_SET_UNIX_SUP), tid as u64, notif_slot as u64) }) == 1
+/// Shared trap-frame page layout (u64 words): arch TrapFrame words at [0..),
+/// event header at [48..52).
+pub const TF_EVENT: usize = 48;
+pub const TF_FAULT_ADDR: usize = 49;
+pub const TF_FAULT_ERR: usize = 50;
+pub const TF_FAULT_PC: usize = 51;
+pub const TF_EVENT_SYSCALL: u64 = 1;
+pub const TF_EVENT_FAULT: u64 = 2;
+
+/// Register indices inside the trap-frame page, per architecture.
+pub mod reg {
+    #[cfg(target_arch = "x86_64")]
+    pub mod x86 {
+        pub const RAX: usize = 14; pub const RIP: usize = 17;
+        pub const RDI: usize = 9; pub const RSI: usize = 10; pub const RDX: usize = 11;
+        pub const R10: usize = 5; pub const R8: usize = 7;
+    }
+    #[cfg(target_arch = "aarch64")]
+    pub mod arm {
+        pub const X0: usize = 0; pub const X1: usize = 1; pub const X2: usize = 2;
+        pub const X3: usize = 3; pub const X4: usize = 4; pub const X8: usize = 8;
+        pub const ELR: usize = 31;
+    }
+    #[cfg(target_arch = "riscv64")]
+    pub mod rv {
+        pub const A0: usize = 9; pub const A1: usize = 10; pub const A2: usize = 11;
+        pub const A7: usize = 16; pub const MEPC: usize = 31;
+    }
 }
 
-/// Read GPR `idx` of a parked Unix guest (returns u64::MAX if not parked).
-pub fn sup_getregs(tid: usize, idx: usize) -> u64 {
-    unsafe { sys::invoke2(sys::inv_root(sys::m::TCB_SUP_GETREGS), tid as u64, idx as u64) }
+/// Bind a shared trap-frame Frame (cap slot) to task `tid`. Once bound, the
+/// task's syscalls/faults are delegated to its handler. `None` clears it.
+pub fn set_trap_frame(tid: usize, frame_slot: Option<usize>) -> bool {
+    let f = match frame_slot { Some(s) => s as u64, None => u64::MAX };
+    (unsafe { sys::invoke2(sys::inv_root(sys::m::TCB_SET_TRAP_FRAME), tid as u64, f) }) == 0
 }
 
-/// Convenience: read GPR `idx` as Option (None when the guest isn't parked).
-pub fn sup_getregs_opt(tid: usize, idx: usize) -> Option<u64> {
-    let v = sup_getregs(tid, idx);
-    if v == u64::MAX { None } else { Some(v) }
+/// Register the caller as `tid`'s syscall/fault handler, signalled on the
+/// Notification cap at `notif_slot`.
+pub fn set_handler(tid: usize, notif_slot: usize) -> bool {
+    (unsafe { sys::invoke2(sys::inv_root(sys::m::TCB_SET_HANDLER), tid as u64, notif_slot as u64) }) == 0
 }
 
-/// Write GPR `idx` of a parked Unix guest (does not resume it).
-pub fn sup_setregs(tid: usize, idx: usize, val: u64) -> bool {
-    (unsafe { sys::invoke3(sys::inv_root(sys::m::TCB_SUP_SETREGS), tid as u64, idx as u64, val) }) == 1
+/// Set a task's TLS base (x86 FS_BASE / aarch64 TPIDR_EL0 / riscv tp).
+pub fn set_tls(tid: usize, base: u64) -> bool {
+    (unsafe { sys::invoke2(sys::inv_root(sys::m::TCB_SET_TLS), tid as u64, base) }) == 0
 }
 
-/// Set the guest's return register (arch rax/a0), advance its saved RIP past the
-/// syscall instruction, and resume it.
-pub fn sup_set_ret(tid: usize, val: u64) -> bool {
-    (unsafe { sys::invoke2(sys::inv_root(sys::m::TCB_SUP_SET_RET), tid as u64, val) }) == 1
+/// Resume a delegated task parked on a syscall or fault (after editing its
+/// shared trap frame). Returns true if the task was parked.
+pub fn resume_task(tid: usize) -> bool {
+    (unsafe { sys::invoke1(sys::inv_root(sys::m::TCB_RESUME), tid as u64) }) == 1
 }
 
-/// Copy `buf.len()` bytes from guest `tid`'s address space at `guest_va` into `buf`.
-/// Returns the byte count, or None if a guest page is unmapped. Lets a supervisor
-/// read a parked guest's write()/openat() buffers across address spaces.
-pub fn sup_readmem(tid: usize, guest_va: u64, buf: &mut [u8]) -> Option<usize> {
-    let r = unsafe { sys::invoke4(sys::inv_root(sys::m::TCB_SUP_READMEM), tid as u64, guest_va, buf.as_mut_ptr() as u64, buf.len() as u64) };
+/// Create a task in an existing VSpace (cap slot) — the caller builds the
+/// address space from Frames with `vspace_map`, then creates the TCB bound to
+/// it. The task starts suspended; wire caps and call `resume_task`/`start_task`.
+pub fn create_task_in_vspace(vspace_slot: usize, entry: u64, stack_top: u64, arg: u64) -> Option<usize> {
+    let r = unsafe { sys::invoke4(sys::inv_root(sys::m::TCB_CREATE), vspace_slot as u64, entry, stack_top, arg) };
     if r == u64::MAX { None } else { Some(r as usize) }
 }
 
-/// Copy `buf` into guest `tid`'s address space at `guest_va` (e.g. deliver a
-/// read() result). Returns the byte count, or None on an unmapped guest page.
-pub fn sup_writemem(tid: usize, guest_va: u64, buf: &[u8]) -> Option<usize> {
-    let r = unsafe { sys::invoke4(sys::inv_root(sys::m::TCB_SUP_WRITEMEM), tid as u64, guest_va, buf.as_ptr() as u64, buf.len() as u64) };
-    if r == u64::MAX { None } else { Some(r as usize) }
+/// Switch a task's address space to a VSpace cap slot.
+pub fn set_space(tid: usize, vspace_slot: usize) -> bool {
+    (unsafe { sys::invoke2(sys::inv_root(sys::m::TCB_SET_SPACE), tid as u64, vspace_slot as u64) }) == 0
+}
+
+/// Map `frame_slot` into `vspace_slot` at `va` with rights (CAP_READ|CAP_WRITE;
+/// CAP_USER is implied). Returns true on success.
+pub fn vspace_map_rights(vspace_slot: usize, frame_slot: usize, va: u64, rights: u8) -> bool {
+    (unsafe { sys::invoke3(sys::inv(vspace_slot as u64, sys::m::VSPACE_MAP), frame_slot as u64, va, rights as u64) }) == 0
+}
+
+/// Unmap the page at `va` from the VSpace. Returns true if a mapping existed.
+pub fn vspace_unmap_va(vspace_slot: usize, va: u64) -> bool {
+    (unsafe { sys::invoke1(sys::inv(vspace_slot as u64, sys::m::VSPACE_UNMAP), va) }) == 1
+}
+
+/// Change permissions of the page at `va` in the VSpace (CAP_READ|CAP_WRITE).
+pub fn vspace_protect(vspace_slot: usize, va: u64, rights: u8) -> bool {
+    (unsafe { sys::invoke2(sys::inv(vspace_slot as u64, sys::m::VSPACE_PROTECT), va, rights as u64) }) == 1
+}
+
+/// Unmap every mapping of `frame_slot` from the VSpace; returns cleared count.
+pub fn vspace_unmap_frame(vspace_slot: usize, frame_slot: usize) -> u64 {
+    unsafe { sys::invoke1(sys::inv(vspace_slot as u64, sys::m::VSPACE_UNMAP_FRAME), frame_slot as u64) }
+}
+
+/// Create a fresh zeroed Frame object (4 KiB) and return its cap slot.
+pub fn frame_create() -> Option<usize> {
+    let s = unsafe { sys::invoke2(sys::inv_root(sys::m::OBJ_CREATE), 6 /*Frame*/, (CAP_READ | CAP_WRITE | CAP_GRANT) as u64) };
+    if s == u64::MAX { None } else { Some(s as usize) }
+}
+
+/// Create a fresh VSpace object (page-table root) and return its cap slot.
+pub fn vspace_create() -> Option<usize> {
+    let s = unsafe { sys::invoke2(sys::inv_root(sys::m::OBJ_CREATE), 7 /*VSpace*/, (CAP_READ | CAP_WRITE | CAP_GRANT) as u64) };
+    if s == u64::MAX { None } else { Some(s as usize) }
 }
 
 /// Arch GPR indices for the current target so supervisors name registers, not
