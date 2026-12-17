@@ -1841,6 +1841,21 @@ pub mod tcp {
     pub const OP_READ: u64 = 0x7403;  // +SharedBuffer cap, len high32 -> bytes read
     pub const OP_WRITE: u64 = 0x7404; // +SharedBuffer cap, len high32 -> bytes written
     pub const OP_STATE: u64 = 0x7405; // -> 1 connected / 0 not
+
+    // ---- Per-session TCP terminal (multi-session netstack + per-zone ACL) ----
+    // A client opens a session on the netstack "net-open-recv" endpoint (it may
+    // hold a BADGED copy of that cap, minted by the zone manager). Every request
+    // runs over the client's own session endpoint via Call (one-shot reply).
+    // The netstack checks an ACL keyed by the session's badge (label): a connect
+    // or listen is allowed only if (label, port) was registered by the zone
+    // manager's policy call. Requests are [op, port/len] (+ ip word for CONNECT,
+    // + SharedBuffer cap for READ/WRITE).
+    pub const SOP_CONNECT: u32 = 0x7410; // arg=port, words[0]=ipv4 little-endian -> 1/0
+    pub const SOP_LISTEN: u32 = 0x7411;  // arg=port -> 1/0
+    pub const SOP_STATE: u32 = 0x7412;   // -> 1 established / 0
+    pub const SOP_CLOSE: u32 = 0x7413;   // -> 0
+    pub const SOP_WRITE: u32 = 0x7414;   // +SharedBuffer cap, arg=len -> bytes written
+    pub const SOP_READ: u32 = 0x7415;    // +SharedBuffer cap, arg=len -> bytes read
 }
 
 /// Client: open a TCP terminal. `spec` = "listen:PORT" or "connect:IP:PORT".
@@ -1867,6 +1882,52 @@ pub fn tcp_write(req_ep: u64, rep_ep: u64, buf: &SharedBuffer, n: usize) -> u64 
 pub fn tcp_read(req_ep: u64, rep_ep: u64, buf: &SharedBuffer, n: usize) -> u64 {
     send_cap(req_ep, tcp::OP_READ | ((n as u64) << 32), buf.cap_slot());
     recv(rep_ep)
+}
+
+/// Per-session TCP terminal client (netstack multi-session / per-zone ACL).
+/// Open on the netstack `net-open-recv` endpoint (possibly a BADGED copy from
+/// the zone manager, which carries the zone label the netstack checks its ACL
+/// against). All traffic runs over the returned session endpoint.
+pub struct TcpSession {
+    pub sess: ClientSession,
+}
+impl TcpSession {
+    /// Open a TCP terminal session against `open_ep`.
+    pub fn open(open_ep: u64) -> Option<TcpSession> {
+        let rep_slot = create_endpoint(CAP_RECV | CAP_SEND | CAP_GRANT)?;
+        let rep_ep = cap_objid(rep_slot)?;
+        let sess = ClientSession::open(open_ep, rep_ep)?;
+        Some(TcpSession { sess })
+    }
+    /// Connect to `10.0.2.15`-style IPv4 `ip` (host byte order) on `port`.
+    /// The netstack ACL must allow (session label, port).
+    pub fn connect(&self, ip: [u8; 4], port: u16) -> bool {
+        let ipw = u32::from_le_bytes(ip) as u64;
+        let inw = [port as u64 | (ipw << 16)];
+        let mut out = [0u64; 1];
+        let _ = self.sess.rpc_v(tcp::SOP_CONNECT, &inw, &mut out);
+        out[0] != 0
+    }
+    pub fn listen(&self, port: u16) -> bool {
+        let mut out = [0u64; 1];
+        let _ = self.sess.rpc_v(tcp::SOP_LISTEN, &[port as u64], &mut out);
+        out[0] != 0
+    }
+    pub fn connected(&self) -> bool {
+        let mut out = [0u64; 1];
+        let _ = self.sess.rpc_v(tcp::SOP_STATE, &[], &mut out);
+        out[0] != 0
+    }
+    pub fn write(&self, buf: &SharedBuffer) -> u64 {
+        decode_reply(self.sess.call_buffer(tcp::SOP_WRITE, &[], buf)).unwrap_or(0)
+    }
+    pub fn read(&self, buf: &SharedBuffer) -> u64 {
+        decode_reply(self.sess.call_buffer(tcp::SOP_READ, &[], buf)).unwrap_or(0)
+    }
+    pub fn close(&self) {
+        let mut out = [0u64; 1];
+        let _ = self.sess.rpc_v(tcp::SOP_CLOSE, &[], &mut out);
+    }
 }
 
 /// Client: is the session connected?
@@ -2152,6 +2213,12 @@ impl ClientSession {
         let _ = Session::new(self.ep, self.reply_ep).rpc_v_caps(op, &inw[1..], &[], &mut out, &mut []);
         out[0]
     }
+    /// Multi-word RPC on this session (Call with no input/output caps): words
+    /// follow the opcode. Used by protocols with a small multi-word request
+    /// (e.g. TCP SOP_CONNECT carrying [port, ip]).
+    pub fn rpc_v(&self, op: u32, in_words: &[u64], out: &mut [u64]) -> usize {
+        Session::new(self.ep, self.reply_ep).rpc_v_caps(op, in_words, &[], out, &mut [])
+    }
     /// From a shared control page the client filled, issue a dataspace RPC that
     /// carries a buffer capability (zero-copy), on this session.
     pub fn call_buffer(&self, op: u32, words: &[u64], buf: &SharedBuffer) -> u64 {
@@ -2286,6 +2353,56 @@ impl SessionTable {
 
     pub fn live_count(&self) -> usize {
         self.sessions.iter().filter(|s| s.live).count()
+    }
+
+    /// Is session slot `i` still live? (server-side cleanup keyed by index)
+    pub fn is_live(&self, i: usize) -> bool {
+        i < MAX_SESSIONS && self.sessions[i].live
+    }
+
+    /// Policy label (caller open-endpoint badge) of session slot `i`.
+    pub fn label_of(&self, i: usize) -> u64 {
+        if i < MAX_SESSIONS { self.sessions[i].label } else { 0 }
+    }
+
+    /// Full multi-word + capability poll on live sessions: returns a decoded
+    /// `Request` (op, arg, words, data buffer, session index/label/id) to the
+    /// closure. This is the TCP-terminal server shape: a request can be
+    /// multi-word (OPEN spec) and carry a SharedBuffer (READ/WRITE) on the
+    /// session's own endpoint.
+    pub fn poll_req<F>(&mut self, mut handler: F) -> Option<(usize, u32, u32)>
+    where
+        F: FnMut(Request) -> Option<u64>,
+    {
+        for i in 0..MAX_SESSIONS {
+            if !self.sessions[i].live { continue; }
+            let mut w = [0u64; MSG_WORDS];
+            let n = recvv_nb(self.sessions[i].ep, &mut w);
+            if n == 0 { continue; }
+            let op0 = w[0] as u32;
+            if op0 == OP_CLOSE_SESSION {
+                self.sessions[i].live = false;
+                let _ = reply(0);
+                return Some((i, op0, 0));
+            }
+            let cap_slot = last_cap_slot();
+            let (data, arg, end) = if cap_slot >= 0 {
+                let buflen = w[n - 1] as u32;
+                (recv_buffer(buflen as usize), buflen, n.saturating_sub(1))
+            } else {
+                (None, if n >= 2 { w[1] as u32 } else { 0 }, n)
+            };
+            let words: &[u64] = if end > 2 { &w[2..end] } else { &[] };
+            let label = self.sessions[i].label;
+            let sid = self.sessions[i].id;
+            let req = Request { session: i, op: op0, arg, data, words, label, session_id: sid };
+            match handler(req) {
+                Some(rep) => { let _ = reply(rep); }
+                None => { self.sessions[i].live = false; let _ = reply(0); }
+            }
+            return Some((i, op0, arg));
+        }
+        None
     }
 
     /// Dataspace-capable poll: like `poll`, but a request may carry a shared-buffer
