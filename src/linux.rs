@@ -1591,11 +1591,17 @@ mod v2 {
         // Spin briefly for the next trap: the guest is on another host core and
         // usually traps right after we resumed it, so avoiding the futex
         // sleep/wake round-trip is a big win.
-        // Note: do NOT return just because a task is parked — it may be parked
-        // *because the server blocked it* (wait4). Only a change of the event
-        // counter (a guest actually trapped) wakes the server.
+        // Return if a non-blocked task is already parked (its trap is pending;
+        // this also closes the race where the guest traps between resume_task
+        // and reading the event counter). Tasks the server blocked (wait4) are
+        // excluded by the blocked mask.
         let mut spin: u32 = 0;
-        while event_counter().load(Ordering::SeqCst) == cur {
+        loop {
+            for (i, t) in TASKS.iter().enumerate() {
+                if t.used && t.started && t.tf_slot != 0 && tf_state(t.tf_slot) == 1
+                    && !is_blocked(i + 1) { return 1; }
+            }
+            if event_counter().load(Ordering::SeqCst) != cur { return 1; }
             if spin >= 20000 { futex_wait(addr, cur); break; }
             core::hint::spin_loop();
             spin += 1;
