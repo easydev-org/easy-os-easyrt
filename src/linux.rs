@@ -1108,6 +1108,7 @@ mod v2 {
     pub unsafe fn resume_and_wait(_tid: usize) -> u64 { 0 }
     pub unsafe fn notify_try() -> u64 { 0 }
     pub unsafe fn wait_notify() -> u64 { 0 }
+    pub unsafe fn set_blocked(_tid: usize, _blocked: bool) {}
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1210,6 +1211,21 @@ mod v2 {
     struct MapEnt { vspace: u16, used: bool, va: u64, frame: u32, rights: u8 }
     const EMPTY_MAP: MapEnt = MapEnt { vspace: 0, used: false, va: 0, frame: 0, rights: 0 };
     static mut VMAPS: [MapEnt; MAX_VMAPS] = [EMPTY_MAP; MAX_VMAPS];
+
+    /// Tasks the server has blocked in a wait (e.g. wait4 with no exited child
+    /// yet). They stay parked in the monitor (tf state 1) but must NOT count as
+    /// "new trap to service", otherwise the server's wait_notify would return
+    /// immediately forever (busy spin) while a parent waits for its child.
+    static mut BLOCKED_MASK: u64 = 0;
+    pub unsafe fn set_blocked(tid: usize, blocked: bool) {
+        if tid == 0 || tid > 64 { return; }
+        let bit = 1u64 << (tid - 1);
+        if blocked { BLOCKED_MASK |= bit; } else { BLOCKED_MASK &= !bit; }
+    }
+    #[inline]
+    unsafe fn is_blocked(tid: usize) -> bool {
+        tid != 0 && tid <= 64 && (BLOCKED_MASK & (1u64 << (tid - 1))) != 0
+    }
 
     static mut BACKING_FD: i64 = -1;
     static mut BACKING_BASE: u64 = 0;
@@ -1559,8 +1575,9 @@ mod v2 {
 
     /// Non-blocking check: 1 if any guest task is parked, else 0.
     pub unsafe fn notify_try() -> u64 {
-        for t in TASKS.iter() {
-            if t.used && t.started && t.tf_slot != 0 && tf_state(t.tf_slot) == 1 { return 1; }
+        for (i, t) in TASKS.iter().enumerate() {
+            if t.used && t.started && t.tf_slot != 0 && tf_state(t.tf_slot) == 1
+                && !is_blocked(i + 1) { return 1; }
         }
         0
     }
@@ -1574,17 +1591,15 @@ mod v2 {
         // Spin briefly for the next trap: the guest is on another host core and
         // usually traps right after we resumed it, so avoiding the futex
         // sleep/wake round-trip is a big win.
+        // Note: do NOT return just because a task is parked — it may be parked
+        // *because the server blocked it* (wait4). Only a change of the event
+        // counter (a guest actually trapped) wakes the server.
         let mut spin: u32 = 0;
-        loop {
-            for t in TASKS.iter() {
-                if t.used && t.started && t.tf_slot != 0 && tf_state(t.tf_slot) == 1 { return 1; }
-            }
-            if event_counter().load(Ordering::SeqCst) != cur { return 1; }
-            if spin >= 20000 { break; }
+        while event_counter().load(Ordering::SeqCst) == cur {
+            if spin >= 20000 { futex_wait(addr, cur); break; }
             core::hint::spin_loop();
             spin += 1;
         }
-        futex_wait(addr, cur);
         1
     }
 
@@ -2461,6 +2476,12 @@ pub fn reply_fd(fd: u64, word: u64) -> bool {
 pub fn sendv_fd(fd: u64, words: &[u64]) -> bool {
     let n = words.len().min(MSG_WORDS);
     unsafe { write_fd(fd, words.as_ptr() as *const u8, (n * 8) as u64) == (n * 8) as i64 }
+}
+
+/// base-linux: tell the v2 trap monitor that task `tid` is blocked inside the
+/// server (e.g. wait4) and must not be reported as a pending trap.
+pub fn set_task_blocked(tid: usize, blocked: bool) {
+    unsafe { v2::set_blocked(tid, blocked); }
 }
 
 /// Monotonic nanoseconds (for clock_ticks/clock_millis in Linux mode).
