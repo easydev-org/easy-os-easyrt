@@ -1932,7 +1932,7 @@ pub mod tcp {
     pub const SOP_WRITE: u32 = 0x7414;   // +SharedBuffer cap, arg=len -> bytes written
     pub const SOP_READ: u32 = 0x7415;    // +SharedBuffer cap, arg=len -> bytes read
     pub const SOP_SHUTDOWN: u32 = 0x7416; // half-close TX (send FIN), keep RX -> 1/0
-    pub const SOP_LISTEN_LOCAL: u32 = 0x7417; // arg=port | ip<<16: listen on the zone loopback ip -> 1/0
+    pub const SOP_LISTEN_LOCAL: u32 = 0x7417; // arg=port: listen on the zone's private loopback ip -> 1/0
 }
 
 /// Client: open a TCP terminal. `spec` = "listen:PORT" or "connect:IP:PORT".
@@ -1990,13 +1990,12 @@ impl TcpSession {
         let _ = self.sess.rpc_v(tcp::SOP_LISTEN, &[port as u64], &mut out);
         out[0] != 0
     }
-    /// Listen on the zone's private loopback address (127.x.y.z) at `port`. The
-    /// address is derived from the zone cap badge by netstack, so a service only
-    /// needs its internal port; the external published port is never exposed.
-    pub fn listen_local(&self, ip: [u8; 4], port: u16) -> bool {
-        let ipw = u32::from_le_bytes(ip) as u64;
+    /// Listen on the zone's private loopback address at `port`. The address is
+    /// derived from the zone cap badge by netstack, so a service only needs its
+    /// internal port; the external published port is never exposed to it.
+    pub fn listen_local(&self, port: u16) -> bool {
         let mut out = [0u64; 1];
-        let _ = self.sess.rpc_v(tcp::SOP_LISTEN_LOCAL, &[port as u64 | (ipw << 16)], &mut out);
+        let _ = self.sess.rpc_v(tcp::SOP_LISTEN_LOCAL, &[port as u64], &mut out);
         out[0] != 0
     }
     pub fn connected(&self) -> bool {
