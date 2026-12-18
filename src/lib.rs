@@ -1922,6 +1922,7 @@ pub mod tcp {
     pub const SOP_CLOSE: u32 = 0x7413;   // -> 0
     pub const SOP_WRITE: u32 = 0x7414;   // +SharedBuffer cap, arg=len -> bytes written
     pub const SOP_READ: u32 = 0x7415;    // +SharedBuffer cap, arg=len -> bytes read
+    pub const SOP_SHUTDOWN: u32 = 0x7416; // half-close TX (send FIN), keep RX -> 1/0
 }
 
 /// Client: open a TCP terminal. `spec` = "listen:PORT" or "connect:IP:PORT".
@@ -1993,6 +1994,13 @@ impl TcpSession {
     pub fn close(&self) {
         let mut out = [0u64; 1];
         let _ = self.sess.rpc_v(tcp::SOP_CLOSE, &[], &mut out);
+    }
+    /// Half-close: queue a FIN after pending TX data (HTTP responses) while
+    /// still receiving the peer's ACK/FIN. Returns true if a connection was open.
+    pub fn shutdown(&self) -> bool {
+        let mut out = [0u64; 1];
+        let _ = self.sess.rpc_v(tcp::SOP_SHUTDOWN, &[], &mut out);
+        out[0] != 0
     }
 }
 
@@ -2222,7 +2230,10 @@ pub(crate) const OP_OPEN_SESSION: u32 = 0xFFFF_FF00;
 pub(crate) const OP_CLOSE_SESSION: u32 = 0xFFFF_FF01;
 
 /// The maximum number of simultaneous per-client sessions a server tracks.
-pub const MAX_SESSIONS: usize = 16;
+// Per-server concurrent session cap. Raised from 16: a boot with many zones
+// opens one long-lived fs session per zone manager plus per-service sessions
+// (init + managers + zone services + subzone managers quickly exceed 16).
+pub const MAX_SESSIONS: usize = 64;
 
 /// One server-side session: the endpoint the server receives this client's
 /// requests on, the id it handed the client, and a per-session opaque state word
