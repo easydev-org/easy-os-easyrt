@@ -986,6 +986,7 @@ unsafe fn invoke(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
             M::TCB_SET_HANDLER => if v2::tcb_set_handler(a1 as usize, a2 as usize) { 0 } else { u64::MAX },
             M::TCB_SET_TLS => if v2::tcb_set_tls(a1 as usize, a2) { 0 } else { u64::MAX },
             M::TCB_RESUME => if v2::resume_task(a1 as usize) { 1 } else { 0 },
+            M::TCB_RESUME_WAIT => v2::resume_and_wait(a1 as usize),
             M::TCB_SET_SPACE => {
                 let vspace = match obj_get(a2) { Some(o) if o.kind == K_VSPACE => o.a as usize, _ => return u64::MAX };
                 if v2::tcb_set_space(a1 as usize, vspace) { 0 } else { u64::MAX }
@@ -1103,6 +1104,7 @@ mod v2 {
     pub unsafe fn task_kill(_tid: usize) -> bool { false }
     pub unsafe fn start_task(_tid: usize) -> bool { false }
     pub unsafe fn resume_task(_tid: usize) -> bool { false }
+    pub unsafe fn resume_and_wait(_tid: usize) -> u64 { 0 }
     pub unsafe fn notify_try() -> u64 { 0 }
     pub unsafe fn wait_notify() -> u64 { 0 }
 }
@@ -1541,6 +1543,13 @@ mod v2 {
         tf_write_state(tf, 2);
         futex_wake(frame_view(tf) + (W_STATE as u64) * 8);
         true
+    }
+
+    /// TCB_RESUME_WAIT equivalent: resume `tid` and block until a guest parks
+    /// (returns the next pending event, like the kernel's ReplyRecv analogue).
+    pub unsafe fn resume_and_wait(tid: usize) -> u64 {
+        resume_task(tid);
+        wait_notify()
     }
 
     /// Non-blocking check: 1 if any guest task is parked, else 0.
