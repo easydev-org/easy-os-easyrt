@@ -105,6 +105,8 @@ pub mod sys {
         pub const VSPACE_UNMAP: u32 = 11;
         pub const VSPACE_PROTECT: u32 = 12;
         pub const VSPACE_UNMAP_FRAME: u32 = 13;
+        /// Explicit huge-page split (2 MiB -> 512 x 4 KiB, 1 GiB -> 512 x 2 MiB).
+        pub const VSPACE_SPLIT: u32 = 14;
         // Frame
         pub const FRAME_MAP: u32 = 10;
         pub const FRAME_UNMAP: u32 = 11;
@@ -869,6 +871,13 @@ pub fn vspace_unmap_va(vspace_slot: usize, va: u64) -> bool {
 pub fn vspace_protect(vspace_slot: usize, va: u64, rights: u8) -> bool {
     let k = (rights & 0x0f) as u64 | if rights & CAP_EXEC != 0 { 8 } else { 0 };
     (unsafe { sys::invoke2(sys::inv(vspace_slot as u64, sys::m::VSPACE_PROTECT), va, k) }) == 1
+}
+
+/// Explicitly split the huge (2 MiB / 1 GiB) leaf covering `va` one level
+/// (2 MiB -> 512 x 4 KiB pages, 1 GiB -> 512 x 2 MiB blocks), preserving
+/// backing and permissions. No operation splits implicitly.
+pub fn vspace_split(vspace_slot: usize, va: u64) -> bool {
+    (unsafe { sys::invoke1(sys::inv(vspace_slot as u64, sys::m::VSPACE_SPLIT), va) }) == 1
 }
 
 /// Unmap every mapping of `frame_slot` from the VSpace; returns cleared count.
