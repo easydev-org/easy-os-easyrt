@@ -484,6 +484,21 @@ pub fn untyped_retype_frame(untyped_slot: usize, offset: u64) -> Option<usize> {
     if r == u64::MAX { None } else { Some(r as usize) }
 }
 
+/// Frame object sizes (bytes) for seL4-style sized frames.
+pub const FRAME_SIZE_4K: u64 = 4096;
+pub const FRAME_SIZE_2M: u64 = 0x20_0000;
+pub const FRAME_SIZE_1G: u64 = 0x4000_0000;
+
+/// Carve a Frame of `size` bytes (4096 / 2 MiB / 1 GiB) from untyped
+/// `untyped_slot` at byte `offset` (aligned to `size`); returns its Frame cap
+/// slot. Map it with `vspace_map_rights` at a VA aligned to `size`.
+pub fn untyped_retype_frame_sized(untyped_slot: usize, offset: u64, size: u64) -> Option<usize> {
+    let r = unsafe {
+        sys::invoke3(sys::inv(untyped_slot as u64, sys::m::UNTYPED_RETYPE), offset, 0, size)
+    };
+    if r == u64::MAX { None } else { Some(r as usize) }
+}
+
 /// Retype a first-class TCB object (type=1) from untyped at `offset`.
 pub fn untyped_retype_tcb(untyped_slot: usize, offset: u64) -> Option<usize> {
     let r = unsafe { sys::invoke2(sys::inv(untyped_slot as u64, sys::m::UNTYPED_RETYPE), offset, 1) };
