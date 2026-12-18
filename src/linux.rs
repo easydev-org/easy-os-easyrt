@@ -465,7 +465,6 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
         crate::sys::WAIT_NOTIFY => return op(L::WAIT_NOTIFY, a, b, c, d, e),
         crate::sys::NOTIFY_TRY => return op(L::NOTIFY_TRY, a, b, c, d, e),
         crate::sys::SELF => return op(L::SELF, a, b, c, d, e),
-        crate::sys::PING => return 0x1234,
         crate::sys::CONSOLE_PUT => return op(L::CONSOLE_PUT, a, b, c, d, e),
         crate::sys::SPAWN => return op(L::SPAWN, a, b, c, d, e),
         crate::sys::WAIT => return op(L::WAIT, a, b, c, d, e),
@@ -509,7 +508,6 @@ unsafe fn op(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
             0
         }
         L::SELF => sc1(SYS_GETTID, 0) as u64,
-        L::PING => 0x1234,
         L::TICKS_RUN => mono_ns() / 1_000_000,
 
         // ---- A3/A5: spawn a separate easyos ELF as a Linux process ----

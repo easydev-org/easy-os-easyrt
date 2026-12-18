@@ -38,7 +38,6 @@ pub mod sys {
     pub const NOTIFY_TRY: u64 = 17;
     pub const SELF: u64 = 18;
     pub const INVOKE: u64 = 19;
-    pub const PING: u64 = 20;
     pub const CONSOLE_PUT: u64 = 21;
     pub const SPAWN: u64 = 22;
     pub const WAIT: u64 = 23;
@@ -250,7 +249,7 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
 
 // ---- Safe wrappers (servers call these; no unsafe needed above this line) ----
 
-/// Emit a diagnostic tag to the kernel log (the SYS_LOG self-test hook).
+/// Emit a diagnostic tag to the kernel log (SYS_LOG).
 pub fn log(tag: u64) {
     unsafe { sys::raw3(sys::LOG, tag, 0, 0) };
 }
@@ -851,7 +850,10 @@ pub fn set_space(tid: usize, vspace_slot: usize) -> bool {
 /// Map `frame_slot` into `vspace_slot` at `va` with rights (CAP_READ|CAP_WRITE;
 /// CAP_USER is implied). Returns true on success.
 pub fn vspace_map_rights(vspace_slot: usize, frame_slot: usize, va: u64, rights: u8) -> bool {
-    (unsafe { sys::invoke3(sys::inv(vspace_slot as u64, sys::m::VSPACE_MAP), frame_slot as u64, va, rights as u64) }) == 0
+    // CAP_* rights bits are the same low bits as the kernel map:: bits, except
+    // CAP_EXEC (bit 5) which maps to map::EXEC (bit 3).
+    let k = (rights & 0x0f) as u64 | if rights & CAP_EXEC != 0 { 8 } else { 0 };
+    (unsafe { sys::invoke3(sys::inv(vspace_slot as u64, sys::m::VSPACE_MAP), frame_slot as u64, va, k) }) == 0
 }
 
 /// Unmap the page at `va` from the VSpace. Returns true if a mapping existed.
@@ -861,7 +863,8 @@ pub fn vspace_unmap_va(vspace_slot: usize, va: u64) -> bool {
 
 /// Change permissions of the page at `va` in the VSpace (CAP_READ|CAP_WRITE).
 pub fn vspace_protect(vspace_slot: usize, va: u64, rights: u8) -> bool {
-    (unsafe { sys::invoke2(sys::inv(vspace_slot as u64, sys::m::VSPACE_PROTECT), va, rights as u64) }) == 1
+    let k = (rights & 0x0f) as u64 | if rights & CAP_EXEC != 0 { 8 } else { 0 };
+    (unsafe { sys::invoke2(sys::inv(vspace_slot as u64, sys::m::VSPACE_PROTECT), va, k) }) == 1
 }
 
 /// Unmap every mapping of `frame_slot` from the VSpace; returns cleared count.
@@ -1203,6 +1206,9 @@ pub const CAP_WRITE: u8 = 1 << 1;
 pub const CAP_GRANT: u8 = 1 << 2;
 pub const CAP_SEND: u8 = 1 << 3;
 pub const CAP_RECV: u8 = 1 << 4;
+/// Request executable permission on a VSPACE_MAP/VSPACE_PROTECT mapping
+/// (arch map::EXEC = 8; mapped from CAP_* right bits by VSPACE_MAP).
+pub const CAP_EXEC: u8 = 1 << 5;
 
 /// Find a capability slot of the given kind tag, optionally matching an object id
 /// (`u64::MAX` = any). Returns the slot, or None.
