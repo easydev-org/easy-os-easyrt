@@ -1860,11 +1860,15 @@ mod v2 {
         // one core shared, every trap would wait for a context switch; on two
         // cores the spin-wait handshake completes in parallel.
         { let mask: u64 = 1 << 1; sc3(203, 0, 8, (&mask) as *const u64 as u64); }
-        // Install Syscall User Dispatch. Allowed region = [64 KiB, 4 GiB):
-        // covers the monitor binary and its rt_sigreturn trampoline; guest
-        // images live at >= 512 GiB and are trapped.
-        let off: u64 = 0x1_0000;
-        let len: u64 = 0xffff_0000;
+        // Install Syscall User Dispatch. The allowed region ONLY needs to
+        // cover the rt_sigreturn trampoline page: every other monitor syscall
+        // runs with SELECTOR=0 (written at the top of monitor_park), which
+        // allows it regardless of IP. Using a broad [64 KiB, 4 GiB) range
+        // accidentally exempted guest images linked below 4 GiB (e.g. static
+        // glibc at 0x40000000), so those guests executed REAL host syscalls
+        // with guest pointers and silently corrupted state.
+        let off: u64 = (easy_sigreturn_trampoline as u64) & !0xfff;
+        let len: u64 = 0x1000;
         sc6(SYS_PRCTL, 59 /*PR_SET_SYSCALL_USER_DISPATCH*/, 1 /*DISPATCH_ON*/,
             off, len, core::ptr::addr_of_mut!(SELECTOR) as u64, 0);
         core::ptr::write_volatile(core::ptr::addr_of_mut!(SELECTOR), 1);
