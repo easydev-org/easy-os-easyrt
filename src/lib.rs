@@ -68,6 +68,10 @@ pub mod sys {
         pub const TCB_SET_SCHED_CONTEXT: u32 = 62;
         pub const TCB_TICKS_RUN: u32 = 63;
         pub const TCB_DISABLE_FPU: u32 = 64;
+        /// Topology / placement (seL4_TCB_SetAffinity + read-only queries).
+        pub const TCB_SET_AFFINITY: u32 = 65;
+        pub const TCB_CPU_COUNT: u32 = 66;
+        pub const TCB_CORE_ID: u32 = 67;
         pub const TCB_THREAD_CREATE: u32 = 16;
         pub const TCB_THREAD_PARK: u32 = 17;
         pub const TCB_THREAD_UNPARK: u32 = 18;
@@ -1220,6 +1224,22 @@ pub fn cap_find(tag: u64, id: u64) -> Option<u64> {
 /// Set task `tid`'s scheduling priority (0 = highest). Returns true on success.
 pub fn set_priority(tid: usize, prio: u8) -> bool {
     (unsafe { sys::invoke2(sys::inv_root(sys::m::TCB_SET_PRIORITY), tid as u64, prio as u64) }) == 0
+}
+
+/// Pin task `tid` to CPU core `cpu` (0..cpu_count()), or pass `0xff` to make
+/// it pooled (scheduler picks any core). Requires control over `tid`.
+pub fn set_affinity(tid: usize, cpu: u8) -> bool {
+    (unsafe { sys::invoke2(sys::inv_root(sys::m::TCB_SET_AFFINITY), tid as u64, cpu as u64) }) == 0
+}
+
+/// Number of online CPU cores.
+pub fn cpu_count() -> u64 {
+    unsafe { sys::invoke0(sys::inv_root(sys::m::TCB_CPU_COUNT)) }
+}
+
+/// Core the calling task is currently running on.
+pub fn core_id() -> u64 {
+    unsafe { sys::invoke0(sys::inv_root(sys::m::TCB_CORE_ID)) }
 }
 
 /// Bind an MCS-style scheduling context to task `tid`: it may run at most
