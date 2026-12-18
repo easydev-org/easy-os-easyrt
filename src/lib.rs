@@ -94,6 +94,9 @@ pub mod sys {
         pub const TCB_WRITE_REGS: u32 = 57;
         pub const TCB_GET_TLS: u32 = 58;
         pub const TCB_TASK_EXIT_CODE: u32 = 59;
+        /// Resume a parked client and block on the handler notification in one
+        /// invoke (seL4 ReplyRecv analogue for trap-frame delegation).
+        pub const TCB_RESUME_WAIT: u32 = 60;
         // VSpace
         pub const VSPACE_MAP: u32 = 10;
         pub const VSPACE_UNMAP: u32 = 11;
@@ -782,6 +785,13 @@ pub fn resume_task(tid: usize) -> bool {
     (unsafe { sys::invoke1(sys::inv_root(sys::m::TCB_RESUME), tid as u64) }) == 1
 }
 
+/// Resume a parked delegated task `tid` and wait on the handler notification in
+/// ONE invoke (the seL4 ReplyRecv shape for the shared-trap-frame protocol).
+/// Returns the notification bits, or u64::MAX on failure.
+pub fn resume_and_wait(tid: usize, notif_slot: usize) -> u64 {
+    unsafe { sys::invoke2(sys::inv_root(sys::m::TCB_RESUME_WAIT), tid as u64, notif_slot as u64) }
+}
+
 /// Read the full trap-frame register context of a delegated task into `out`
 /// (seL4 TCB.ReadRegisters). Returns the number of words copied, or None.
 pub fn read_regs(tid: usize, out: &mut [u64]) -> Option<usize> {
@@ -860,22 +870,37 @@ pub fn vspace_create() -> Option<usize> {
 /// numbers. Excluded on base-linux (x86_64+linux) where delegation is unused and
 /// the arch cfg would otherwise collide.
 pub mod unix_reg {
+    // x86_64 TrapFrame word layout: rax=14, rip=17, cs=18, rflags=19 (the
+    // kernel's arch::UNIX_PC_IDX is 17; 18 is CS, not RIP — easyrt #3).
     #[cfg(all(target_arch = "x86_64", not(target_os = "linux")))]
     pub const RET: usize = 14; // rax
     #[cfg(all(target_arch = "x86_64", not(target_os = "linux")))]
-    pub const PC: usize = 18;  // rip
+    pub const PC: usize = 17;  // rip
+    #[cfg(all(target_arch = "x86_64", not(target_os = "linux")))]
+    pub const CS: usize = 18;  // cs
+    #[cfg(all(target_arch = "x86_64", not(target_os = "linux")))]
+    pub const FLAGS: usize = 19; // rflags
     #[cfg(all(target_arch = "aarch64", not(target_os = "linux")))]
     pub const RET: usize = 0;  // x[0] (a0)
     #[cfg(all(target_arch = "aarch64", not(target_os = "linux")))]
     pub const PC: usize = 31;  // elr
+    #[cfg(all(target_arch = "aarch64", not(target_os = "linux")))]
+    pub const FLAGS: usize = 32; // spsr
     #[cfg(all(target_arch = "riscv64", not(target_os = "linux")))]
     pub const RET: usize = 9;  // regs[9] = x10 (a0)
     #[cfg(all(target_arch = "riscv64", not(target_os = "linux")))]
     pub const PC: usize = 31;  // mepc
+    #[cfg(all(target_arch = "riscv64", not(target_os = "linux")))]
+    pub const FLAGS: usize = 32; // mstatus
+    // base-linux: delegation unused; keep the same x86 word indices.
     #[cfg(target_os = "linux")]
-    pub const RET: usize = 14; // base-linux: delegation unused
+    pub const RET: usize = 14;
     #[cfg(target_os = "linux")]
-    pub const PC: usize = 18;
+    pub const PC: usize = 17;
+    #[cfg(target_os = "linux")]
+    pub const CS: usize = 18;
+    #[cfg(target_os = "linux")]
+    pub const FLAGS: usize = 19;
 }
 
 /// Wait for child `tid`; returns its exit code.
@@ -2464,6 +2489,9 @@ struct ClockPage {
     hz: u64,
     seconds: u64,
     millis: u64,
+    counter: u64,
+    counter_hz: u64,
+    ns: u64,
 }
 
 /// Read the raw timer tick count (no syscall — a plain memory load).
@@ -2477,6 +2505,44 @@ pub fn clock_ticks() -> u64 {
 #[cfg(target_os = "linux")]
 #[inline]
 pub fn clock_ticks() -> u64 { crate::linux::mono_ns() / 1_000_000 }
+
+/// Nanoseconds since boot. The clock page snapshots `ns` and the arch counter
+/// on every timer tick; on x86_64/aarch64 we also read the live arch counter
+/// (TSC / CNTVCT) so the value has sub-tick resolution.
+#[inline]
+#[cfg(not(target_os = "linux"))]
+pub fn clock_ns() -> u64 {
+    let base = unsafe { core::ptr::read_volatile((CLOCK_VA + 56) as *const u64) };
+    let c_ts = unsafe { core::ptr::read_volatile((CLOCK_VA + 40) as *const u64) };
+    let hz = unsafe { core::ptr::read_volatile((CLOCK_VA + 48) as *const u64) };
+    #[cfg(target_arch = "x86_64")]
+    let now = { let lo: u32; let hi: u32; unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)); } ((hi as u64) << 32) | lo as u64 };
+    #[cfg(target_arch = "aarch64")]
+    let now = { let v: u64; unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg) v, options(nomem, nostack)); } v };
+    #[cfg(target_arch = "riscv64")]
+    let now = 0u64;
+    if hz != 0 && c_ts != 0 && now >= c_ts {
+        base.wrapping_add((now - c_ts).saturating_mul(1_000_000_000) / hz)
+    } else {
+        base
+    }
+}
+#[cfg(target_os = "linux")]
+#[inline]
+pub fn clock_ns() -> u64 { crate::linux::mono_ns() }
+
+/// High-resolution monotonic counter snapshot from the clock page (arch counter
+/// value at the last tick) and its frequency (Hz); 0 if the arch has none.
+#[inline]
+#[cfg(not(target_os = "linux"))]
+pub fn clock_counter() -> (u64, u64) {
+    let v = unsafe { core::ptr::read_volatile((CLOCK_VA + 40) as *const u64) };
+    let hz = unsafe { core::ptr::read_volatile((CLOCK_VA + 48) as *const u64) };
+    (v, hz)
+}
+#[cfg(target_os = "linux")]
+#[inline]
+pub fn clock_counter() -> (u64, u64) { (crate::linux::mono_ns(), 1_000_000_000) }
 
 /// Timer frequency in Hz (ticks per second).
 #[inline]
