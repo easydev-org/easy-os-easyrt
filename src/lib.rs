@@ -65,10 +65,10 @@ pub mod sys {
         pub const TCB_CONFIGURE: u32 = 10;
         pub const TCB_BIND_RUN: u32 = 11;
         // TCB methods (root; target tid is the first argument)
-        pub const TCB_SET_PRIORITY: u32 = 12;
-        pub const TCB_SET_SCHED_CONTEXT: u32 = 13;
-        pub const TCB_TICKS_RUN: u32 = 14;
-        pub const TCB_DISABLE_FPU: u32 = 15;
+        pub const TCB_SET_PRIORITY: u32 = 61;
+        pub const TCB_SET_SCHED_CONTEXT: u32 = 62;
+        pub const TCB_TICKS_RUN: u32 = 63;
+        pub const TCB_DISABLE_FPU: u32 = 64;
         pub const TCB_THREAD_CREATE: u32 = 16;
         pub const TCB_THREAD_PARK: u32 = 17;
         pub const TCB_THREAD_UNPARK: u32 = 18;
