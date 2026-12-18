@@ -1244,12 +1244,17 @@ mod v2 {
         "easy_sigreturn_trampoline:",
         "mov rax, 15",
         "syscall",
+        // Jump into a guest register frame WITHOUT touching the guest stack:
+        // the first push on a COW fork child's stack page would take a #PF
+        // inside the monitor, and the fault handler would overwrite the very
+        // trap frame we are still reading.  Use the monitor stack for popfq
+        // and a static slot in the monitor image for the jump target.
         ".global easy_enter_frame",
         "easy_enter_frame:",
         // rdi = pointer to TrapFrame words (GPRs at 0..15, rip@17, rflags@19, rsp@20)
         "mov rsi, rdi",
-        "mov rsp, [rsi + 20*8]",
-        "push qword ptr [rsi + 17*8]",
+        "mov rax, [rsi + 17*8]",
+        "mov [rip + easy_enter_target], rax",
         "push qword ptr [rsi + 19*8]",
         "popfq",
         "mov r15, [rsi + 0*8]",
@@ -1266,8 +1271,13 @@ mod v2 {
         "mov rcx, [rsi + 12*8]",
         "mov rbx, [rsi + 13*8]",
         "mov rax, [rsi + 14*8]",
+        "mov rsp, [rsi + 20*8]",
         "mov rsi, [rsi + 10*8]",
-        "ret",
+        "jmp qword ptr [rip + easy_enter_target]",
+        ".section .data",
+        ".align 8",
+        "easy_enter_target: .quad 0",
+        ".section .text",
     );
 
     #[inline]
