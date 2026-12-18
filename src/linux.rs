@@ -59,6 +59,7 @@ mod sysnr {
     pub const SYS_FUTEX: u64 = 202;
     pub const SYS_EXIT: u64 = 60;
     pub const SYS_GETPPID: u64 = 110;
+    pub const SYS_SCHED_SETAFFINITY: u64 = 203;
 }
 #[cfg(target_arch = "aarch64")]
 mod sysnr {
@@ -1303,6 +1304,10 @@ mod v2 {
         sc6(SYS_MMAP, MON_SCRATCH_VA, (CMD_CAP as u64) * 32, PROT_RWX, MAP_SHARED_FIXED,
             fd as u64, CMD_FRAME_OFF);
         V2_ACTIVE = true;
+        // Pin the server to CPU 0 so guest tasks (pinned to CPU 1 in child_enter)
+        // run in parallel with the server: the spin-wait handshake then completes
+        // without a context switch on either side.
+        { let mask: u64 = 1 << 0; sc3(203, 0, 8, (&mask) as *const u64 as u64); }
         true
     }
 
@@ -1566,11 +1571,19 @@ mod v2 {
         let addr = MON_EVENT_VA;
         let cnt = event_counter();
         let cur = cnt.load(Ordering::SeqCst);
-        // Quick check: if any task is already parked, return immediately.
-        for t in TASKS.iter() {
-            if t.used && t.started && t.tf_slot != 0 && tf_state(t.tf_slot) == 1 { return 1; }
+        // Spin briefly for the next trap: the guest is on another host core and
+        // usually traps right after we resumed it, so avoiding the futex
+        // sleep/wake round-trip is a big win.
+        let mut spin: u32 = 0;
+        loop {
+            for t in TASKS.iter() {
+                if t.used && t.started && t.tf_slot != 0 && tf_state(t.tf_slot) == 1 { return 1; }
+            }
+            if event_counter().load(Ordering::SeqCst) != cur { return 1; }
+            if spin >= 20000 { break; }
+            core::hint::spin_loop();
+            spin += 1;
         }
-        if event_counter().load(Ordering::SeqCst) != cur { return 1; }
         futex_wait(addr, cur);
         1
     }
@@ -1697,8 +1710,15 @@ mod v2 {
         let cnt = event_counter();
         cnt.fetch_add(1, Ordering::SeqCst);
         futex_wake(MON_EVENT_VA);
-        // Wait until the server resumes us (state != 1).
+        // Wait until the server resumes us (state != 1). Spin briefly first:
+        // the server usually runs on another host core, so the resume lands in
+        // a few hundred ns and a futex sleep/wake would cost far more.
         let st_addr = (tf as u64) + (W_STATE as u64) * 8;
+        let mut spin: u32 = 0;
+        while core::ptr::read_volatile(tf.add(W_STATE)) == 1 && spin < 20000 {
+            core::hint::spin_loop();
+            spin += 1;
+        }
         while core::ptr::read_volatile(tf.add(W_STATE)) == 1 {
             let v = core::ptr::read_volatile(st_addr as *const u32);
             if v == 1 { futex_wait(st_addr, 1); }
@@ -1781,6 +1801,10 @@ mod v2 {
         core::ptr::write_volatile(tf.add(W_CMDS), 0);
         core::ptr::write_volatile(tf.add(W_RESTART), 0);
         core::ptr::write_volatile(tf.add(W_STATE), 0);
+        // Pin the guest to a different host CPU than the server (CPU 0): with
+        // one core shared, every trap would wait for a context switch; on two
+        // cores the spin-wait handshake completes in parallel.
+        { let mask: u64 = 1 << 1; sc3(203, 0, 8, (&mask) as *const u64 as u64); }
         // Install Syscall User Dispatch. Allowed region = [64 KiB, 4 GiB):
         // covers the monitor binary and its rt_sigreturn trampoline; guest
         // images live at >= 512 GiB and are trapped.
