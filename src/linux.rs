@@ -649,7 +649,11 @@ unsafe fn op(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
             let mut i = 0usize;
             while i < MAX_OBJ {
                 if OBJ[i].kind != K_FREE && match OBJ[i].kind {
-                    K_ENDPOINT | K_NOTIF => OBJ[i].a == a,
+                    // Endpoint/notif ids are fds, frame ids are backing-frame
+                    // indices, vspace ids are vspace indices; all of these are
+                    // the object's identity (returned by CAP_OBJID). Other
+                    // kinds fall back to the cap slot index.
+                    K_ENDPOINT | K_NOTIF | K_FRAME | K_VSPACE => OBJ[i].a == a,
                     _ => i as u64 == a,
                 } {
                     kind = OBJ[i].kind; slot = i; found = true; break;
@@ -1117,9 +1121,16 @@ mod v2 {
 
     const FRAME_SIZE: u64 = 4096;
     const BACKING_FRAMES: u64 = 65536; // 256 MiB
-    const RESERVED_FRAMES: u64 = 129;  // 0 event, 1..=128 commands
-    const CMD_CAP: usize = 16384;
+    // Frame 0 is the event counter; frames 1.. are per-task command buffers.
+    // Every task needs its OWN buffer: all tasks share one backing memfd, and a
+    // single shared scratch area let one task's queued CMD_MAP be applied to
+    // another task's VSpace (repeated fork/exec corrupted mappings and
+    // livelocked the guest).
+    const CMD_CAP: usize = 4096;
+    const CMD_STRIDE: u64 = (CMD_CAP as u64) * 32; // bytes per task
+    const CMD_FRAMES: u64 = CMD_STRIDE / FRAME_SIZE; // 32 frames per task
     const CMD_FRAME_OFF: u64 = 1 * FRAME_SIZE;
+    const RESERVED_FRAMES: u64 = 1 + (MAX_TASKS as u64) * CMD_FRAMES;
 
     // Fixed monitor addresses (outside the guest's ranges: guest images are at
     // >= 0x8000_0000 and libraries/mmap at >= 0x6000_0000_0000).
@@ -1327,8 +1338,9 @@ mod v2 {
         // Map the monitor's shared pages in the server too: event counter page
         // (futex wake target) and the command buffer (the child reads commands).
         sc6(SYS_MMAP, MON_EVENT_VA, FRAME_SIZE, PROT_RWX, MAP_SHARED_FIXED, fd as u64, 0);
-        sc6(SYS_MMAP, MON_SCRATCH_VA, (CMD_CAP as u64) * 32, PROT_RWX, MAP_SHARED_FIXED,
-            fd as u64, CMD_FRAME_OFF);
+        // The whole per-task command area is covered by the backing memfd
+        // mapping at BACKING_BASE + CMD_FRAME_OFF, so the server needs no
+        // separate mapping here.
         V2_ACTIVE = true;
         // Pin the server to CPU 0 so guest tasks (pinned to CPU 1 in child_enter)
         // run in parallel with the server: the spin-wait handshake then completes
@@ -1390,7 +1402,8 @@ mod v2 {
         let tf = frame_view(tf_slot) as *mut u64;
         let count = core::ptr::read_volatile(tf.add(W_CMDS)) as usize;
         if count >= CMD_CAP { return; }
-        let cmd = (BACKING_BASE + CMD_FRAME_OFF) as *mut u64;
+        let idx = match TASKS.iter().position(|t| t.used && t.tf_slot == tf_slot) { Some(i) => i, None => return };
+        let cmd = (BACKING_BASE + CMD_FRAME_OFF + (idx as u64) * CMD_STRIDE) as *mut u64;
         let o = count * 4;
         core::ptr::write_volatile(cmd.add(o), op);
         core::ptr::write_volatile(cmd.add(o + 1), va);
@@ -1407,7 +1420,18 @@ mod v2 {
             if VMAPS[i].used && VMAPS[i].vspace as usize == vspace && VMAPS[i].va == va { slot = i; break; }
             if !VMAPS[i].used && slot == usize::MAX { slot = i; }
         }
-        if slot == usize::MAX { return false; }
+        if slot == usize::MAX {
+            // Table full: evict one stale entry belonging to a destroyed
+            // vspace (their pages were unmapped when the task exited), else
+            // fail.
+            let mut ev = usize::MAX;
+            for i in 0..MAX_VMAPS {
+                if VMAPS[i].used && !VSPACES[VMAPS[i].vspace as usize] { ev = i; break; }
+            }
+            if ev == usize::MAX { return false; }
+            VMAPS[ev].used = false;
+            slot = ev;
+        }
         VMAPS[slot] = MapEnt { vspace: vspace as u16, used: true, va, frame: frame as u32, rights };
         if let Some(tf) = live_task_for_vspace(vspace) {
             push_cmd(tf, CMD_MAP, va, frame as u64, rights as u64);
@@ -1466,6 +1490,7 @@ mod v2 {
         for i in 0..MAX_TASKS {
             if !TASKS[i].used {
                 TASKS[i] = TaskEnt { used: true, vspace, tf_slot: 0, entry, rsp: stack_top, tls: 0, handler: 0, pid: 0, started: false };
+                set_blocked(i + 1, false);
                 return Some(i + 1);
             }
         }
@@ -1693,6 +1718,7 @@ mod v2 {
         let tf = tf_words(MON_TF_VA);
         let count = core::ptr::read_volatile(tf.add(W_CMDS)) as usize;
         if count == 0 { return; }
+        // child_enter mapped THIS task's own command buffer at MON_SCRATCH_VA.
         let cmd = MON_SCRATCH_VA as *const u64;
         for i in 0..count {
             let o = i * 4;
@@ -1792,11 +1818,11 @@ mod v2 {
     unsafe fn child_enter(tid: usize) -> ! {
         let t = TASKS[tid - 1];
         let tf_slot = t.tf_slot;
-        // Map event page and shared command buffer.
+        // Map event page and this task's own command buffer.
         sc6(SYS_MMAP, MON_EVENT_VA, FRAME_SIZE, PROT_RWX, MAP_SHARED_FIXED,
             BACKING_FD as u64, 0);
-        sc6(SYS_MMAP, MON_SCRATCH_VA, (CMD_CAP as u64) * 32, PROT_RWX, MAP_SHARED_FIXED,
-            BACKING_FD as u64, CMD_FRAME_OFF);
+        sc6(SYS_MMAP, MON_SCRATCH_VA, CMD_STRIDE, PROT_RWX, MAP_SHARED_FIXED,
+            BACKING_FD as u64, CMD_FRAME_OFF + ((tid - 1) as u64) * CMD_STRIDE);
         // Alternate signal stack (monitor handlers never run on the guest stack).
         sc6(SYS_MMAP, MON_ALT_VA, MON_ALT_SIZE, 3, MAP_PRIVATE_ANON_FIXED, u64::MAX, 0);
         // Trap-frame page.
