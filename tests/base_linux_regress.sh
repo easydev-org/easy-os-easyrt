@@ -19,7 +19,10 @@ set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"
 RT="$(cd "$HERE/.." && pwd)"
 OUT="${EASY_BASELINUX_OUT:-$RT/target/base-linux}"
+# Clean output names that collide with prior runs/directories (e.g. an older
+# "session" directory would make rustc refuse to output the "session" binary).
 mkdir -p "$OUT"
+rm -rf "$OUT/session" "$OUT/session."* 2>/dev/null || true
 [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
 
 echo "[base-linux] building easyrt for x86_64-unknown-linux-gnu (panic=abort)"
