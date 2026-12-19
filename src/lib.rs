@@ -81,8 +81,11 @@ pub mod sys {
         pub const TCB_TASK_STATE: u32 = 23;
         pub const TCB_TASK_KILL: u32 = 24;
         pub const TCB_TASK_RESUME: u32 = 25;
-        pub const TCB_SET_SUPERVISOR: u32 = 26;
         pub const TCB_FAULT_INFO: u32 = 27;
+        /// seL4 TCB_SetFaultEndpoint (root method 69; a1=tid, a2=endpoint cap
+        /// slot or u64::MAX to clear) and TCB_SetTimeoutEndpoint (70).
+        pub const TCB_SET_FAULT_ENDPOINT: u32 = 69;
+        pub const TCB_SET_TIMEOUT_ENDPOINT: u32 = 70;
         pub const TCB_MAP_INTO: u32 = 34;
         pub const TCB_SPAWN: u32 = 35;
         // seL4-style minimal task/delegation mechanism
@@ -1016,19 +1019,30 @@ pub fn notify_bits(notif_slot: usize, bits: u64) -> bool {
 }
 
 /// Create a Notification object and install a capability to it; returns its slot
-/// (or None). Wait on it with `wait_notify`, bind an IRQ with `irq_bind`, or make
-/// it the fault-delivery channel with `set_supervisor`.
+/// (or None). Wait on it with `wait_notify`, bind an IRQ with `irq_bind`, or
+/// drive trap-frame delegation with `set_handler`.
 pub fn create_fault_notification(rights: u8) -> Option<usize> {
     let s = unsafe { sys::invoke2(sys::inv_root(sys::m::OBJ_CREATE), 5 /*Notification*/, rights as u64) };
     if s == u64::MAX { None } else { Some(s as usize) }
 }
 
-/// Make the caller the fault supervisor of `child`. `notif_slot` is the caller's
-/// capability slot of a Notification; when `child` faults, the kernel parks it
-/// and signals this notification, and the caller inspects/kills/resumes it.
+/// Register the seL4 fault endpoint of `child`: `ep_slot` is the caller's
+/// Endpoint capability slot. When `child` faults, the fault is delivered as a
+/// one-shot IPC Call on that endpoint: message words [type (1=VM fault / 2=user
+/// exception), addr, rip, err] and the faulting tid as the message badge
+/// (`msg_badge()`), with a one-shot reply capability on the handler. The handler
+/// replies (resume -> re-fault) or kills the task. `None` clears the binding.
 /// Returns true on success.
-pub fn set_supervisor(child: usize, notif_slot: usize) -> bool {
-    (unsafe { sys::invoke2(sys::inv_root(sys::m::TCB_SET_SUPERVISOR), child as u64, notif_slot as u64) }) == 0
+pub fn set_fault_endpoint(child: usize, ep_slot: Option<usize>) -> bool {
+    let slot = match ep_slot { Some(s) => s as u64, None => u64::MAX };
+    (unsafe { sys::invoke2(sys::inv_root(sys::m::TCB_SET_FAULT_ENDPOINT), child as u64, slot) }) == 0
+}
+
+/// Register the seL4 MCS timeout endpoint of `child` (a Call deadline expiry is
+/// delivered there as a Timeout message [3,0,0,0]). `None` clears it.
+pub fn set_timeout_endpoint(child: usize, ep_slot: Option<usize>) -> bool {
+    let slot = match ep_slot { Some(s) => s as u64, None => u64::MAX };
+    (unsafe { sys::invoke2(sys::inv_root(sys::m::TCB_SET_TIMEOUT_ENDPOINT), child as u64, slot) }) == 0
 }
 
 /// Fault info of a parked task: (addr, rip, err), or None if not faulted.

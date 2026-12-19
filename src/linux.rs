@@ -965,7 +965,10 @@ unsafe fn invoke(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
             M::TCB_TASK_STATE => if v2::V2_ACTIVE { v2::task_state(a1 as usize) as u64 } else { op(L::TASK_STATE, a1, 0, 0, 0, 0) },
             M::TCB_TASK_KILL => if v2::V2_ACTIVE { if v2::task_kill(a1 as usize) { 1 } else { u64::MAX } } else { op(L::TASK_KILL, a1, 0, 0, 0, 0) },
             M::TCB_TASK_RESUME => op(L::TASK_RESUME, a1, 0, 0, 0, 0),
-            M::TCB_SET_SUPERVISOR => op(L::SET_SUPERVISOR, a1, a2, 0, 0, 0),
+            // base-linux has no fault endpoint delivery; keep the supervised
+            // accounting so task_state reports a dead supervised child as faulted.
+            M::TCB_SET_FAULT_ENDPOINT => op(L::SET_SUPERVISOR, a1, a2, 0, 0, 0),
+            M::TCB_SET_TIMEOUT_ENDPOINT => 0,
             M::TCB_FAULT_INFO => u64::MAX,
             M::TCB_MAP_INTO => u64::MAX,
             M::TCB_CREATE => {
