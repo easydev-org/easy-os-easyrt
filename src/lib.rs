@@ -128,8 +128,10 @@ pub mod sys {
         // Device
         pub const DEVICE_MAP: u32 = 10;
         pub const DEVICE_PLATFORM: u32 = 11;
-        // Notification
-        pub const NOTIF_BIND_IRQ: u32 = 10;
+        // IrqHandler (seL4 IRQHandler_*); IRQ_M_GET is the root IRQControl_Get.
+        pub const IRQ_GET: u32 = 74;
+        pub const IRQ_BIND_NOTIFICATION: u32 = 10;
+        pub const IRQ_UNBIND: u32 = 11;
         // Vcpu
         pub const VCPU_CREATE: u32 = 10;
         pub const VCPU_VMWRITE: u32 = 11;
@@ -969,9 +971,36 @@ pub fn create_notification(rights: u8) -> Option<usize> {
     if s == u64::MAX { None } else { Some(s as usize) }
 }
 
-/// Bind IRQ `irq` to the notification capability in `notif_slot`. Returns success.
+/// seL4 `IRQControl_Get`: mint an IRQHandler capability for IRQ line `irq`
+/// (capability = authority over that line). Returns its cap slot, or None.
+pub fn irq_handler_get(irq: u8) -> Option<usize> {
+    let r = unsafe { sys::invoke1(sys::inv_root(sys::m::IRQ_GET), irq as u64) };
+    if r == u64::MAX { None } else { Some(r as usize) }
+}
+
+/// seL4 `IRQHandler_SetNotification`: bind the Notification capability in
+/// `notif_slot` to the IRQ line owned by `handler_slot`, replacing any prior
+/// notification on that line. Returns true on success.
+pub fn irq_bind_notification(handler_slot: usize, notif_slot: usize) -> bool {
+    (unsafe { sys::invoke1(sys::inv(handler_slot as u64, sys::m::IRQ_BIND_NOTIFICATION), notif_slot as u64) }) == 0
+}
+
+/// seL4 `IRQHandler_Clear`: detach the Notification bound to the IRQ line owned
+/// by `handler_slot`. Returns true on success.
+pub fn irq_handler_clear(handler_slot: usize, notif_slot: usize) -> bool {
+    (unsafe { sys::invoke1(sys::inv(handler_slot as u64, sys::m::IRQ_UNBIND), notif_slot as u64) }) == 0
+}
+
+/// Bind IRQ `irq` to the notification capability in `notif_slot` via the seL4
+/// IRQHandler model: mint a handler capability for the line and bind the
+/// Notification to it. Returns true on success. (Callers that need to unbind
+/// or reuse the handler should call `irq_handler_get` +
+/// `irq_bind_notification` themselves.)
 pub fn irq_bind(notif_slot: usize, irq: u8) -> bool {
-    (unsafe { sys::invoke1(sys::inv(notif_slot as u64, sys::m::NOTIF_BIND_IRQ), irq as u64) }) == 0
+    match irq_handler_get(irq) {
+        Some(h) => irq_bind_notification(h, notif_slot),
+        None => false,
+    }
 }
 
 /// Block until the notification in `notif_slot` is signaled; returns the pending

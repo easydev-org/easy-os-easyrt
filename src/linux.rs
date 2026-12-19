@@ -953,6 +953,8 @@ unsafe fn invoke(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
             M::UNTYPED_CREATE => op(L::UNTYPED_CREATE, a1, 0, 0, 0, 0),
             M::REGION_CREATE => op(L::REGION_CREATE, a1, a2, a3, 0, 0),
             M::DEVICE_PLATFORM => op(L::PLATFORM_DEVICE, a1, 0, 0, 0, 0),
+            // seL4 IRQControl_Get: base-linux has no real guest IRQs; no handler.
+            M::IRQ_GET => u64::MAX,
             M::VCPU_CREATE => u64::MAX,
             M::TCB_THREAD_CREATE => u64::MAX,
             M::TCB_THREAD_PARK => u64::MAX,
@@ -1023,7 +1025,6 @@ unsafe fn invoke(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         (K_REGION, M::REGION_PAGES) => op(L::REGION_PAGES, slot, a1, a2, a3, 0),
         (K_PAGE, M::PAGE_MAP) => op(L::SHARED_MAP, slot, a1, a2, a3, 0),
         (K_PAGE, M::PAGE_PHYS) => op(L::SHARED_PHYS, slot, a1, a2, a3, 0),
-        (K_NOTIF, M::NOTIF_BIND_IRQ) => op(L::IRQ_BIND, slot, a1, a2, a3, 0),
         (K_FRAME, M::FRAME_MAP) => match obj_get(slot as u64) {
             Some(o) => v2::frame_view(o.a as usize), None => u64::MAX,
         },
