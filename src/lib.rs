@@ -116,6 +116,18 @@ pub mod sys {
         pub const UNTYPED_RETYPE: u32 = 10;
         pub const UNTYPED_SPLIT: u32 = 11;
         pub const UNTYPED_CREATE: u32 = 12;
+        // Untyped_Retype object kinds (seL4 Untyped_Retype: every object comes
+        // from untyped memory; the retyped capability starts with ALL rights).
+        pub const RT_FRAME: u64 = 0;
+        pub const RT_TCB: u64 = 1;
+        pub const RT_SCHED_CONTEXT: u64 = 2;
+        pub const RT_VSPACE: u64 = 3;
+        pub const RT_ENDPOINT: u64 = 4;
+        pub const RT_NOTIFICATION: u64 = 5;
+        pub const RT_REPLY: u64 = 6;
+        pub const RT_CNODE: u64 = 7;
+        pub const RT_SHARED_PAGE: u64 = 8;
+        pub const RT_IRQ_HANDLER: u64 = 9;
         // SchedContext
         pub const SC_CONFIGURE: u32 = 10;
         // SharedRegion
@@ -148,7 +160,10 @@ pub mod sys {
         pub const VCPU_MSR_PASSTHRU: u32 = 20;
         pub const VCPU_SETMSRSHADOW: u32 = 21;
         // kernel root methods
-        pub const OBJ_CREATE: u32 = 40;
+        // Generic capability method: change the rights/badge of a capability in
+        // the caller's own table (windows -> weaker only, no amplification).
+        pub const CAP_MUTATE: u32 = 0x100c;
+        pub const CAP_KIND: u32 = 0x1010;
         pub const OBJ_DESTROY: u32 = 41;
         pub const OBJ_MSG_BADGE: u32 = 42;
         pub const OBJ_MSR: u32 = 43;
@@ -380,17 +395,93 @@ pub fn last_cap_slot() -> i64 {
     (unsafe { sys::invoke0(sys::inv_root(sys::m::CAP_LAST)) }) as i64
 }
 
+/// Allocate a fresh object of untyped retype kind `kind` with exactly `rights`
+/// (seL4 model: every kernel object is retyped from an untyped region; the
+/// retyped capability starts with ALL rights and is then weakened to `rights`
+/// with CAP_MUTATE). The backing untyped regions are kept alive in a small
+/// bump-allocated arena; destroying an object returns its page to the untyped
+/// bitmap so a wrapped cursor can retype it again.
+#[cfg(not(target_os = "linux"))]
+fn make_object(kind: u64, rights: u8) -> Option<usize> {
+    const MAX_ARENAS: usize = 256;
+    const ARENA_PAGES: u64 = 8;
+    static mut ARENAS: [usize; MAX_ARENAS] = [usize::MAX; MAX_ARENAS];
+    static mut ACAP: [u64; MAX_ARENAS] = [0; MAX_ARENAS];
+    static mut CURSOR: usize = 0;
+    let total = MAX_ARENAS * (ARENA_PAGES as usize);
+    for _ in 0..total {
+        let idx = unsafe { CURSOR };
+        unsafe { CURSOR = (CURSOR + 1) % total; }
+        let ai = idx / (ARENA_PAGES as usize);
+        let page = (idx % (ARENA_PAGES as usize)) as u64;
+        let stale = {
+            let a = unsafe { ARENAS[ai] };
+            a == usize::MAX || unsafe { sys::invoke1(sys::inv(a as u64, sys::m::CAP_KIND), a as u64) } != 7
+        };
+        let u = unsafe {
+            if stale {
+                let mut cap = ARENA_PAGES;
+                let mut nu = untyped_create(ARENA_PAGES);
+                if nu.is_none() { nu = untyped_create(4); cap = 4; }
+                if nu.is_none() { nu = untyped_create(2); cap = 2; }
+                if nu.is_none() { nu = untyped_create(1); cap = 1; }
+                match nu {
+                    Some(s) => { ARENAS[ai] = s; ACAP[ai] = cap; s }
+                    None => return None,
+                }
+            } else { ARENAS[ai] }
+        };
+        if page >= unsafe { ACAP[ai] } { continue; }
+        let c = unsafe {
+            sys::invoke3(sys::inv(u as u64, sys::m::UNTYPED_RETYPE), page * FRAME_SIZE_4K, kind, 0)
+        };
+        if c == u64::MAX { continue; }
+        // Weaken the retyped cap to the caller's requested rights (no amplification).
+        if rights != 0 && unsafe { sys::invoke2(sys::inv(c, sys::m::CAP_MUTATE), rights as u64, u64::MAX) } != 0 {
+            return None;
+        }
+        return Some(c as usize);
+    }
+    None
+}
+
+/// base-linux emulation: delegate to the host dispatcher's object creation.
+#[cfg(target_os = "linux")]
+fn make_object(kind: u64, rights: u8) -> Option<usize> {
+    let s = unsafe { sys::invoke2(sys::inv_root(40 /* OBJ_CREATE emulation */), kind, rights as u64) };
+    if s == u64::MAX { None } else { Some(s as usize) }
+}
+
+#[cfg(not(target_os = "linux"))]
+const KIND_ENDPOINT: u64 = sys::m::RT_ENDPOINT;
+#[cfg(target_os = "linux")]
+const KIND_ENDPOINT: u64 = 0;
+#[cfg(not(target_os = "linux"))]
+const KIND_SHARED_PAGE: u64 = sys::m::RT_SHARED_PAGE;
+#[cfg(target_os = "linux")]
+const KIND_SHARED_PAGE: u64 = 1;
+#[cfg(not(target_os = "linux"))]
+const KIND_NOTIFICATION: u64 = sys::m::RT_NOTIFICATION;
+#[cfg(target_os = "linux")]
+const KIND_NOTIFICATION: u64 = 5;
+#[cfg(not(target_os = "linux"))]
+const KIND_FRAME: u64 = sys::m::RT_FRAME;
+#[cfg(target_os = "linux")]
+const KIND_FRAME: u64 = 6;
+#[cfg(not(target_os = "linux"))]
+const KIND_VSPACE: u64 = sys::m::RT_VSPACE;
+#[cfg(target_os = "linux")]
+const KIND_VSPACE: u64 = 7;
+
 /// Create an Endpoint object; returns its capability slot, or None.
 pub fn create_endpoint(rights: u8) -> Option<usize> {
-    let s = unsafe { sys::invoke2(sys::inv_root(sys::m::OBJ_CREATE), 0 /*Endpoint*/, rights as u64) };
-    if s == u64::MAX { None } else { Some(s as usize) }
+    make_object(KIND_ENDPOINT, rights)
 }
 
 /// Create a SharedPage object; returns its capability slot, or None. Map it with
 /// `map_shared` to get a writable/readable view (one 4 KiB frame).
 pub fn create_shared_page(rights: u8) -> Option<usize> {
-    let s = unsafe { sys::invoke2(sys::inv_root(sys::m::OBJ_CREATE), 1 /*SharedPage*/, rights as u64) };
-    if s == u64::MAX { None } else { Some(s as usize) }
+    make_object(KIND_SHARED_PAGE, rights)
 }
 
 /// Send `word` on `ep` transferring the capability in `cap_slot`. Used to hand a
@@ -893,14 +984,12 @@ pub fn vspace_unmap_frame(vspace_slot: usize, frame_slot: usize) -> u64 {
 
 /// Create a fresh zeroed Frame object (4 KiB) and return its cap slot.
 pub fn frame_create() -> Option<usize> {
-    let s = unsafe { sys::invoke2(sys::inv_root(sys::m::OBJ_CREATE), 6 /*Frame*/, (CAP_READ | CAP_WRITE | CAP_GRANT) as u64) };
-    if s == u64::MAX { None } else { Some(s as usize) }
+    make_object(KIND_FRAME, CAP_READ | CAP_WRITE | CAP_GRANT)
 }
 
 /// Create a fresh VSpace object (page-table root) and return its cap slot.
 pub fn vspace_create() -> Option<usize> {
-    let s = unsafe { sys::invoke2(sys::inv_root(sys::m::OBJ_CREATE), 7 /*VSpace*/, (CAP_READ | CAP_WRITE | CAP_GRANT) as u64) };
-    if s == u64::MAX { None } else { Some(s as usize) }
+    make_object(KIND_VSPACE, CAP_READ | CAP_WRITE | CAP_GRANT)
 }
 
 /// Arch GPR indices for the current target so supervisors name registers, not
@@ -971,8 +1060,7 @@ pub fn cap_count() -> u64 {
 
 /// Create a Notification object; returns its capability slot, or None.
 pub fn create_notification(rights: u8) -> Option<usize> {
-    let s = unsafe { sys::invoke2(sys::inv_root(sys::m::OBJ_CREATE), 5 /*Notification type*/, rights as u64) };
-    if s == u64::MAX { None } else { Some(s as usize) }
+    make_object(KIND_NOTIFICATION, rights)
 }
 
 /// seL4 `IRQControl_Get`: mint an IRQHandler capability for IRQ line `irq`
@@ -1022,8 +1110,7 @@ pub fn notify_bits(notif_slot: usize, bits: u64) -> bool {
 /// (or None). Wait on it with `wait_notify`, bind an IRQ with `irq_bind`, or
 /// drive trap-frame delegation with `set_handler`.
 pub fn create_fault_notification(rights: u8) -> Option<usize> {
-    let s = unsafe { sys::invoke2(sys::inv_root(sys::m::OBJ_CREATE), 5 /*Notification*/, rights as u64) };
-    if s == u64::MAX { None } else { Some(s as usize) }
+    make_object(KIND_NOTIFICATION, rights)
 }
 
 /// Register the seL4 fault endpoint of `child`: `ep_slot` is the caller's

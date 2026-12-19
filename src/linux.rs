@@ -944,7 +944,8 @@ unsafe fn invoke(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
             M::CAP_FIND_NAME => op(L::CAP_FIND_NAME, a1, a2, 0, 0, 0),
             M::CAP_LAST => op(L::CAP_LAST, 0, 0, 0, 0, 0),
             M::CAP_COUNT => op(L::CAP_COUNT, 0, 0, 0, 0, 0),
-            M::OBJ_CREATE => op(L::OBJ_CREATE, a1, a2, a3, 0, 0),
+            // base-linux-only object-creation emulation (kernel ABI has no OBJ_CREATE)
+            40 => op(L::OBJ_CREATE, a1, a2, a3, 0, 0),
             M::OBJ_DESTROY => op(L::OBJ_DESTROY, a1, 0, 0, 0, 0),
             M::OBJ_MSG_BADGE => op(L::MSG_BADGE, 0, 0, 0, 0, 0),
             M::OBJ_MSR => op(L::MSR, a1, a2, a3, 0, 0),
