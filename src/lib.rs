@@ -1438,7 +1438,7 @@ pub fn cap_mint_at(src_slot: usize, target: usize, dest: usize, rights: u8, badg
 /// Fixed CNode slots for named capabilities (ring-3 convention only; the
 /// kernel has no name/hash awareness). Both granter and receiver derive the
 /// same slot from the name, so no kernel-side name lookup is needed.
-pub const NAMED_BASE: usize = 1024;
+pub const NAMED_BASE: usize = 512;
 pub const NAMED_DYNAMIC_BASE: usize = NAMED_BASE + 512;
 pub const NAMED_DYNAMIC_LEN: usize = 1024;
 
