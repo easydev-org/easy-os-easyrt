@@ -90,8 +90,6 @@ pub mod sys {
         pub const TCB_SPAWN: u32 = 35;
         // seL4-style minimal task/delegation mechanism
         pub const TCB_CREATE: u32 = 50;
-        pub const TCB_SET_TRAP_FRAME: u32 = 51;
-        pub const TCB_SET_HANDLER: u32 = 52;
         pub const TCB_SET_TLS: u32 = 53;
         pub const TCB_RESUME: u32 = 54;
         pub const TCB_SET_SPACE: u32 = 55;
@@ -101,7 +99,7 @@ pub mod sys {
         pub const TCB_TASK_EXIT_CODE: u32 = 59;
         /// Resume a parked client and block on the handler notification in one
         /// invoke (seL4 ReplyRecv analogue for trap-frame delegation).
-        pub const TCB_RESUME_WAIT: u32 = 60;
+        pub const TCB_SET_DELEGATE: u32 = 75;
         // VSpace
         pub const VSPACE_MAP: u32 = 10;
         pub const VSPACE_UNMAP: u32 = 11;
@@ -332,7 +330,7 @@ pub fn sendv(ep: u64, words: &[u64]) {
 static mut LAST_BADGE: u64 = 0;
 
 /// Blocking receive of up to `out.len()` words into `out`; returns the count.
-pub(crate) fn recvv(ep: u64, out: &mut [u64]) -> usize {
+pub fn recvv(ep: u64, out: &mut [u64]) -> usize {
     let mut badge = [0u64; 1];
     let n = unsafe { sys::raw4(sys::RECVV, ep, out.as_mut_ptr() as u64, out.len() as u64, badge.as_mut_ptr() as u64) } as usize;
     if n != 0 && n != usize::MAX { unsafe { LAST_BADGE = badge[0]; } }
@@ -866,24 +864,21 @@ pub fn start_task(tid: usize) -> bool {
     (unsafe { sys::invoke1(sys::inv_root(sys::m::TCB_TASK_START), tid as u64) }) == 1
 }
 
-// ---- Shared trap-frame delegation (seL4-style handler model) ----------------
-// A task with a bound trap-frame Frame (TCB.SetTrapFrame) has its syscalls and
-// faults delegated: the kernel writes the arch TrapFrame + an event header into
-// that page, parks the task, and signals the handler notification
-// (TCB.SetHandler). The handler maps the same Frame, edits registers in place,
-// and resumes the task via TCB.Resume. No per-register syscalls, no cross-space
-// memory copy: the handler owns the page and maps guest frames with VSpace.Map.
+// ---- Syscall/fault delegation via the seL4 fault endpoint ----------------
+// A task with a fault endpoint (TCB.SetFaultEndpoint) delivers every user fault
+// to it as a one-shot IPC Call carrying the faulting tid as the message badge.
+// With syscall delegation enabled (TCB.SetDelegate) its syscalls are saved into
+// the TCB register context and delivered the same way with word 0 = 3. The
+// handler reads/edits registers with read_regs/write_regs (seL4 TCB
+// Read/WriteRegisters) and answers with `reply` to resume the task.
 
-/// Shared trap-frame page layout (u64 words): arch TrapFrame words at [0..),
-/// event header at [48..52).
-pub const TF_EVENT: usize = 48;
-pub const TF_FAULT_ADDR: usize = 49;
-pub const TF_FAULT_ERR: usize = 50;
-pub const TF_FAULT_PC: usize = 51;
-pub const TF_EVENT_SYSCALL: u64 = 1;
-pub const TF_EVENT_FAULT: u64 = 2;
+/// Fault-endpoint message kinds (word 0 of the fault Call message, kernel
+/// FAULT_KIND_*).
+pub const FAULT_VM: u64 = 1;
+pub const FAULT_USER: u64 = 2;
+pub const FAULT_SYSCALL: u64 = 3;
 
-/// Register indices inside the trap-frame page, per architecture.
+/// Register indices inside the TCB register context, per architecture.
 pub mod reg {
     #[cfg(target_arch = "x86_64")]
     pub mod x86 {
@@ -904,17 +899,11 @@ pub mod reg {
     }
 }
 
-/// Bind a shared trap-frame Frame (cap slot) to task `tid`. Once bound, the
-/// task's syscalls/faults are delegated to its handler. `None` clears it.
-pub fn set_trap_frame(tid: usize, frame_slot: Option<usize>) -> bool {
-    let f = match frame_slot { Some(s) => s as u64, None => u64::MAX };
-    (unsafe { sys::invoke2(sys::inv_root(sys::m::TCB_SET_TRAP_FRAME), tid as u64, f) }) == 0
-}
-
-/// Register the caller as `tid`'s syscall/fault handler, signalled on the
-/// Notification cap at `notif_slot`.
-pub fn set_handler(tid: usize, notif_slot: usize) -> bool {
-    (unsafe { sys::invoke2(sys::inv_root(sys::m::TCB_SET_HANDLER), tid as u64, notif_slot as u64) }) == 0
+/// Enable (or clear) syscall delegation for task `tid`: its syscalls are saved
+/// into the TCB register context and delivered to its fault endpoint as kind-3
+/// messages (seL4-style OS-server syscall delegation).
+pub fn set_delegate(tid: usize, on: bool) -> bool {
+    (unsafe { sys::invoke2(sys::inv_root(sys::m::TCB_SET_DELEGATE), tid as u64, on as u64) }) == 0
 }
 
 /// Set a task's TLS base (x86 FS_BASE / aarch64 TPIDR_EL0 / riscv tp).
@@ -922,20 +911,15 @@ pub fn set_tls(tid: usize, base: u64) -> bool {
     (unsafe { sys::invoke2(sys::inv_root(sys::m::TCB_SET_TLS), tid as u64, base) }) == 0
 }
 
-/// Resume a delegated task parked on a syscall or fault (after editing its
-/// shared trap frame). Returns true if the task was parked.
+/// Resume a task parked on a delegated syscall/fault (after editing its TCB
+/// register context). Prefer replying to the fault-endpoint message (`reply`),
+/// which consumes the handler's one-shot reply capability; this is the
+/// explicit TCB_Resume form. Returns true if the task was parked.
 pub fn resume_task(tid: usize) -> bool {
     (unsafe { sys::invoke1(sys::inv_root(sys::m::TCB_RESUME), tid as u64) }) == 1
 }
 
-/// Resume a parked delegated task `tid` and wait on the handler notification in
-/// ONE invoke (the seL4 ReplyRecv shape for the shared-trap-frame protocol).
-/// Returns the notification bits, or u64::MAX on failure.
-pub fn resume_and_wait(tid: usize, notif_slot: usize) -> u64 {
-    unsafe { sys::invoke2(sys::inv_root(sys::m::TCB_RESUME_WAIT), tid as u64, notif_slot as u64) }
-}
-
-/// Read the full trap-frame register context of a delegated task into `out`
+/// Read the full TCB register context of a delegated/faulted task into `out`
 /// (seL4 TCB.ReadRegisters). Returns the number of words copied, or None.
 pub fn read_regs(tid: usize, out: &mut [u64]) -> Option<usize> {
     let n = out.len().min(64);
@@ -943,8 +927,9 @@ pub fn read_regs(tid: usize, out: &mut [u64]) -> Option<usize> {
     if r == u64::MAX { None } else { Some(n.min(r as usize)) }
 }
 
-/// Write the full trap-frame register context of a delegated task from `words`
-/// (seL4 TCB.WriteRegisters). Returns the number of words written, or None.
+/// Write the full TCB register context of a delegated/faulted task from `words`
+/// (seL4 TCB.WriteRegisters). Also seeds the initial register context of a
+/// fresh task before its first start. Returns the number of words written.
 pub fn write_regs(tid: usize, words: &[u64]) -> Option<usize> {
     let n = words.len().min(64);
     let r = unsafe { sys::invoke3(sys::inv_root(sys::m::TCB_WRITE_REGS), tid as u64, words.as_ptr() as u64, n as u64) };
@@ -1134,7 +1119,7 @@ pub fn notify_bits(notif_slot: usize, bits: u64) -> bool {
 
 /// Create a Notification object and install a capability to it; returns its slot
 /// (or None). Wait on it with `wait_notify`, bind an IRQ with `irq_bind`, or
-/// drive trap-frame delegation with `set_handler`.
+/// drive delegation via the fault endpoint (`set_delegate`).
 pub fn create_fault_notification(rights: u8) -> Option<usize> {
     make_object(KIND_NOTIFICATION, rights)
 }

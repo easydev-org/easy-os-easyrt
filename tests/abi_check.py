@@ -76,7 +76,7 @@ def main():
     # Constants that easyrt must expose for the shared-trap-frame / MCS surface
     # (regression guard for the kernel root-dispatch numbering fix 61..64).
     for name in ("TCB_SET_PRIORITY", "TCB_SET_SCHED_CONTEXT", "TCB_TICKS_RUN",
-                 "TCB_DISABLE_FPU", "TCB_RESUME_WAIT", "UNTYPED_CREATE",
+                 "TCB_DISABLE_FPU", "TCB_SET_DELEGATE", "UNTYPED_CREATE",
                  "VSPACE_MAP", "VSPACE_PROTECT", "FRAME_MAP", "PAGE_MAP"):
         if name not in rm:
             print("MISSING in easyrt sys::m: %s" % name)

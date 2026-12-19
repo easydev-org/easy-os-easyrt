@@ -962,29 +962,15 @@ unsafe fn invoke(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
                 let vspace = match obj_get(a1) { Some(o) if o.kind == K_VSPACE => o.a as usize, _ => return u64::MAX };
                 match v2::tcb_create(vspace, a2, a3, a4) { Some(t) => t as u64, None => u64::MAX }
             }
-            M::TCB_SET_TRAP_FRAME => {
-                if a2 == u64::MAX { u64::MAX }
-                else {
-                    // a2 is a Frame capability slot; resolve to the frame's
-                    // backing index (obj value) stored in the object table.
-                    match obj_get(a2) {
-                        Some(o) if o.kind == K_FRAME => {
-                            if v2::tcb_set_trap_frame(a1 as usize, o.a as usize) { 0 } else { u64::MAX }
-                        }
-                        _ => u64::MAX,
-                    }
-                }
-            }
-            M::TCB_SET_HANDLER => if v2::tcb_set_handler(a1 as usize, a2 as usize) { 0 } else { u64::MAX },
+            M::TCB_SET_DELEGATE => if v2::tcb_set_delegate(a1 as usize, a2 != 0) { 0 } else { u64::MAX },
             M::TCB_SET_TLS => if v2::tcb_set_tls(a1 as usize, a2) { 0 } else { u64::MAX },
             M::TCB_RESUME => if v2::resume_task(a1 as usize) { 1 } else { 0 },
-            M::TCB_RESUME_WAIT => v2::resume_and_wait(a1 as usize),
+            M::TCB_READ_REGS | M::TCB_WRITE_REGS => u64::MAX,
             M::TCB_SET_SPACE => {
                 let vspace = match obj_get(a2) { Some(o) if o.kind == K_VSPACE => o.a as usize, _ => return u64::MAX };
                 if v2::tcb_set_space(a1 as usize, vspace) { 0 } else { u64::MAX }
             }
             M::TCB_GET_TLS => v2::tcb_get_tls(a1 as usize).unwrap_or(u64::MAX),
-            M::TCB_READ_REGS | M::TCB_WRITE_REGS => u64::MAX,
             M::TCB_SET_PRIORITY => op(L::SET_PRIORITY, a1, a2, 0, 0, 0),
             M::TCB_SET_SCHED_CONTEXT => u64::MAX,
             M::TCB_TICKS_RUN => op(L::TICKS_RUN, a1, 0, 0, 0, 0),
@@ -1088,7 +1074,7 @@ mod v2 {
     pub unsafe fn vspace_unmap_frame(_vspace: usize, _frame: usize) -> u64 { 0 }
     pub unsafe fn tcb_create(_vspace: usize, _entry: u64, _stack_top: u64, _arg: u64) -> Option<usize> { None }
     pub unsafe fn tcb_set_trap_frame(_tid: usize, _frame_slot: usize) -> bool { false }
-    pub unsafe fn tcb_set_handler(_tid: usize, _nslot: usize) -> bool { false }
+    pub unsafe fn tcb_set_delegate(_tid: usize, _on: bool) -> bool { false }
     pub unsafe fn tcb_set_tls(_tid: usize, _base: u64) -> bool { false }
     pub unsafe fn tcb_get_tls(_tid: usize) -> Option<u64> { None }
     pub unsafe fn tcb_set_space(_tid: usize, _vspace: usize) -> bool { false }
@@ -1096,7 +1082,6 @@ mod v2 {
     pub unsafe fn task_kill(_tid: usize) -> bool { false }
     pub unsafe fn start_task(_tid: usize) -> bool { false }
     pub unsafe fn resume_task(_tid: usize) -> bool { false }
-    pub unsafe fn resume_and_wait(_tid: usize) -> u64 { 0 }
     pub unsafe fn notify_try() -> u64 { 0 }
     pub unsafe fn wait_notify() -> u64 { 0 }
     pub unsafe fn set_blocked(_tid: usize, _blocked: bool) {}
@@ -1193,13 +1178,13 @@ mod v2 {
         pub entry: u64,
         pub rsp: u64,
         pub tls: u64,
-        pub handler: usize,
+        pub delegate: bool,
         pub pid: i64,
         pub started: bool,
     }
     const EMPTY_TASK: TaskEnt = TaskEnt {
         used: false, vspace: 0, tf_slot: 0, entry: 0, rsp: 0, tls: 0,
-        handler: 0, pid: 0, started: false,
+        delegate: false, pid: 0, started: false,
     };
     static mut TASKS: [TaskEnt; MAX_TASKS] = [EMPTY_TASK; MAX_TASKS];
     static mut VSPACES: [bool; MAX_VSPACES] = [false; MAX_VSPACES];
@@ -1476,7 +1461,7 @@ mod v2 {
         if vspace == 0 || vspace >= MAX_VSPACES || !VSPACES[vspace] { return None; }
         for i in 0..MAX_TASKS {
             if !TASKS[i].used {
-                TASKS[i] = TaskEnt { used: true, vspace, tf_slot: 0, entry, rsp: stack_top, tls: 0, handler: 0, pid: 0, started: false };
+                TASKS[i] = TaskEnt { used: true, vspace, tf_slot: 0, entry, rsp: stack_top, tls: 0, delegate: false, pid: 0, started: false };
                 set_blocked(i + 1, false);
                 return Some(i + 1);
             }
@@ -1491,8 +1476,8 @@ mod v2 {
         if let Some(i) = tid_idx(tid) { if TASKS[i].used { TASKS[i].tf_slot = frame_slot; return true; } }
         false
     }
-    pub unsafe fn tcb_set_handler(tid: usize, nslot: usize) -> bool {
-        if let Some(i) = tid_idx(tid) { if TASKS[i].used { TASKS[i].handler = nslot; return true; } }
+    pub unsafe fn tcb_set_delegate(tid: usize, on: bool) -> bool {
+        if let Some(i) = tid_idx(tid) { if TASKS[i].used { TASKS[i].delegate = on; return true; } }
         false
     }
     pub unsafe fn tcb_set_tls(tid: usize, base: u64) -> bool {
@@ -1588,12 +1573,6 @@ mod v2 {
         true
     }
 
-    /// TCB_RESUME_WAIT equivalent: resume `tid` and block until a guest parks
-    /// (returns the next pending event, like the kernel's ReplyRecv analogue).
-    pub unsafe fn resume_and_wait(tid: usize) -> u64 {
-        resume_task(tid);
-        wait_notify()
-    }
 
     /// Non-blocking check: 1 if any guest task is parked, else 0.
     pub unsafe fn notify_try() -> u64 {
