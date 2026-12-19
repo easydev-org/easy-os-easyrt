@@ -812,6 +812,8 @@ unsafe fn op(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
                 LAST_RECV_FD = a;
                 PENDING_REPLY = a;
                 LAST_CAP_SLOT = adopt_recv_fd(got);
+                // base-linux has no kernel capability badges: report 0.
+                if d != 0 { unsafe { core::ptr::write_volatile(d as *mut u64, 0); } }
                 (r as u64) / 8
             }
         }
@@ -947,7 +949,6 @@ unsafe fn invoke(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
             // base-linux-only object-creation emulation (kernel ABI has no OBJ_CREATE)
             40 => op(L::OBJ_CREATE, a1, a2, a3, 0, 0),
             M::OBJ_DESTROY => op(L::OBJ_DESTROY, a1, 0, 0, 0, 0),
-            M::OBJ_MSG_BADGE => op(L::MSG_BADGE, 0, 0, 0, 0, 0),
             M::OBJ_MSR => op(L::MSR, a1, a2, a3, 0, 0),
             M::UNTYPED_CREATE => op(L::UNTYPED_CREATE, a1, 0, 0, 0, 0),
             M::REGION_CREATE => op(L::REGION_CREATE, a1, a2, a3, 0, 0),

@@ -165,7 +165,6 @@ pub mod sys {
         pub const CAP_MUTATE: u32 = 0x100c;
         pub const CAP_KIND: u32 = 0x1010;
         pub const OBJ_DESTROY: u32 = 41;
-        pub const OBJ_MSG_BADGE: u32 = 42;
         pub const OBJ_MSR: u32 = 43;
     }
 
@@ -313,10 +312,13 @@ pub fn send(ep: u64, word: u64) {
     unsafe { sys::raw3(sys::SEND, ep, word, u64::MAX) };
 }
 
-/// Blocking receive of one word from endpoint `ep` (via SYS_RECVV).
+/// Blocking receive of one word from endpoint `ep` (via SYS_RECVV). Also
+/// records the sender's badge (seL4 seL4_Recv badge; see `msg_badge`).
 pub fn recv(ep: u64) -> u64 {
     let mut out = [0u64; 1];
-    let n = unsafe { sys::raw3(sys::RECVV, ep, out.as_mut_ptr() as u64, 1) };
+    let mut badge = [0u64; 1];
+    let n = unsafe { sys::raw4(sys::RECVV, ep, out.as_mut_ptr() as u64, 1, badge.as_mut_ptr() as u64) };
+    if n != u64::MAX && n != 0 { unsafe { LAST_BADGE = badge[0]; } }
     if n == u64::MAX { u64::MAX } else if n == 0 { 0 } else { out[0] }
 }
 
@@ -325,15 +327,25 @@ pub fn sendv(ep: u64, words: &[u64]) {
     unsafe { sys::raw3(sys::SENDV, ep, words.as_ptr() as u64, words.len() as u64) };
 }
 
+/// Badge of the sender of the most recently received message (seL4 capability
+/// badge delivered by the receive itself; replaces the old OBJ_MSG_BADGE query).
+static mut LAST_BADGE: u64 = 0;
+
 /// Blocking receive of up to `out.len()` words into `out`; returns the count.
 pub(crate) fn recvv(ep: u64, out: &mut [u64]) -> usize {
-    (unsafe { sys::raw3(sys::RECVV, ep, out.as_mut_ptr() as u64, out.len() as u64) }) as usize
+    let mut badge = [0u64; 1];
+    let n = unsafe { sys::raw4(sys::RECVV, ep, out.as_mut_ptr() as u64, out.len() as u64, badge.as_mut_ptr() as u64) } as usize;
+    if n != 0 && n != usize::MAX { unsafe { LAST_BADGE = badge[0]; } }
+    n
 }
 
 /// NON-BLOCKING receive attempt: returns the count copied, or 0 if no sender is
 /// waiting. Never blocks — lets a server multiplex several endpoints in one loop.
 pub fn recvv_nb(ep: u64, out: &mut [u64]) -> usize {
-    (unsafe { sys::raw3(sys::RECVV_NB, ep, out.as_mut_ptr() as u64, out.len() as u64) }) as usize
+    let mut badge = [0u64; 1];
+    let n = unsafe { sys::raw4(sys::RECVV_NB, ep, out.as_mut_ptr() as u64, out.len() as u64, badge.as_mut_ptr() as u64) } as usize;
+    if n != 0 && n != usize::MAX { unsafe { LAST_BADGE = badge[0]; } }
+    n
 }
 
 // ---- Virtualization mechanism (drives ring-0 VT-x; all guest policy is ours) ----
@@ -1312,9 +1324,9 @@ pub fn obj_destroy(objid: u64) -> u64 {
 
 /// Badge of the sender of the most recently received message. Lets one server
 /// endpoint demultiplex many clients (each client holds a distinctly-badged cap
-/// to the same endpoint).
+/// to the same endpoint). Delivered by the receive itself (RECVV badge out-ptr).
 pub fn msg_badge() -> u64 {
-    unsafe { sys::invoke0(sys::inv_root(sys::m::OBJ_MSG_BADGE)) }
+    unsafe { LAST_BADGE }
 }
 
 /// Cap-kind tags for `cap_find`.
