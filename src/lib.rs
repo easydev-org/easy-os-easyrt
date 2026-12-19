@@ -57,6 +57,7 @@ pub mod sys {
         pub const CAP_OBJID: u32 = 0x1007;
         pub const CAP_LAST: u32 = 0x1008;
         pub const CAP_COUNT: u32 = 0x1009;
+        pub const CAP_M_REPLY: u32 = 0x100a;
         // TCB methods (cap = Tcb object)
         pub const TCB_CONFIGURE: u32 = 10;
         pub const TCB_BIND_RUN: u32 = 11;
@@ -98,6 +99,9 @@ pub mod sys {
         /// Resume a parked client and block on the handler notification in one
         /// invoke (seL4 ReplyRecv analogue for trap-frame delegation).
         pub const TCB_SET_DELEGATE: u32 = 75;
+        /// seL4 TCB_SaveCaller: turn the one-shot reply binding of the last
+        /// received Call into a first-class Reply capability in our own table.
+        pub const TCB_SAVE_CALLER: u32 = 68;
         // VSpace
         pub const VSPACE_MAP: u32 = 10;
         pub const VSPACE_UNMAP: u32 = 11;
@@ -584,6 +588,22 @@ pub fn notify_try(notif_slot: usize) -> u64 {
 /// if a call was pending (single use).
 pub fn reply(word: u64) -> bool {
     (unsafe { sys::raw3(sys::REPLY, word, 0, 0) }) == 0
+}
+
+/// seL4 TCB_SaveCaller: consume the implicit one-shot reply binding of the last
+/// received Call/fault message and save it as a first-class Reply capability in
+/// our own capability table. Returns its cap slot, or None if there is no
+/// pending reply. Reply later with `reply_cap(slot, word)`.
+pub fn save_caller() -> Option<usize> {
+    let r = unsafe { sys::invoke0(sys::inv_root(sys::m::TCB_SAVE_CALLER)) };
+    if r == u64::MAX { None } else { Some(r as usize) }
+}
+
+/// Reply through a saved one-shot Reply capability (seL4 CNode_Invoke on a Reply
+/// object). Delivers `word` to the caller that was saved by `save_caller` and
+/// consumes the Reply capability. Returns true if the reply was delivered.
+pub fn reply_cap(cap_slot: usize, word: u64) -> bool {
+    (unsafe { sys::invoke1(sys::inv(cap_slot as u64, sys::m::CAP_M_REPLY), word) }) == 0
 }
 
 /// Create `pages` pages of untyped memory; returns a cap slot to the region

@@ -195,6 +195,8 @@ mod L {
     pub const TCB_CONFIGURE: u64 = 95;
     pub const SC_CONFIGURE: u64 = 96;
     pub const TCB_BIND_RUN: u64 = 97;
+    pub const SAVE_CALLER: u64 = 135;
+    pub const REPLY_CAP: u64 = 136;
 }
 
 const AF_UNIX: u64 = 1;
@@ -311,6 +313,7 @@ const K_NOTIF: u64 = 4;    // a: eventfd
 const K_FRAME: u64 = 6;    // a: memfd (one 4 KiB page), len: 4096
 const K_VSPACE: u64 = 7;   // a: vspace id
 const K_UNTYPED: u64 = 8;  // a: 0, len: bytes of untyped memory (pages)
+const K_REPLY: u64 = 9;    // a: target tid of a saved one-shot reply capability
 
 #[derive(Clone, Copy)]
 struct Obj { kind: u64, a: u64, len: u64, rights: u8, badge: u64 }
@@ -606,6 +609,26 @@ unsafe fn op(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
                 _ => { obj_free(slot); }
             }
             1
+        }
+        L::SAVE_CALLER => {
+            // seL4 TCB_SaveCaller: save the pending reply binding (the task whose
+            // fault-endpoint message was just received) as a Reply capability.
+            if unsafe { v2::V2_ACTIVE } {
+                let tid = unsafe { v2::save_fault_caller() };
+                if tid == 0 { u64::MAX } else {
+                    match obj_alloc_full(K_REPLY, tid as u64, 0, 0x1f, 0) {
+                        Some(s) => s as u64, None => u64::MAX,
+                    }
+                }
+            } else { u64::MAX }
+        }
+        L::REPLY_CAP => {
+            // seL4 CNode_Invoke on a Reply object: resume the saved task.
+            let slot = a as usize;
+            if slot >= MAX_OBJ || OBJ[slot].kind != K_REPLY { return u64::MAX; }
+            let tid = OBJ[slot].a as usize;
+            obj_free(slot);
+            if unsafe { v2::resume_tid(tid) } { 0 } else { u64::MAX }
         }
         L::CAP_LAST => {
             // The object slot that received a capability with the last RECV/RECVV,
@@ -948,6 +971,7 @@ unsafe fn invoke(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
             M::TCB_THREAD_PARK => u64::MAX,
             M::TCB_THREAD_UNPARK => u64::MAX,
             M::TCB_SPAWN => op(L::SPAWN, a1, a2, 0, 0, 0),
+            M::TCB_SAVE_CALLER => op(L::SAVE_CALLER, 0, 0, 0, 0, 0),
             M::TCB_TASK_CREATE => u64::MAX,
             M::TCB_SPAWN_SUSPEND => op(L::SPAWN_SUSPEND, a1, a2, 0, 0, 0),
             M::TCB_TASK_START => if v2::V2_ACTIVE { if v2::start_task(a1 as usize) { 1 } else { 0 } } else { op(L::TASK_START, a1, 0, 0, 0, 0) },
@@ -1031,6 +1055,7 @@ unsafe fn invoke(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         M::CAP_REVOKE => return u64::MAX,
         M::CAP_OBJID => return op(L::CAP_OBJID, slot, a1, a2, a3, 0),
         M::CAP_DELETE => return op(L::CAP_DELETE, slot, a1, a2, a3, 0),
+        M::CAP_M_REPLY => return op(L::REPLY_CAP, slot, a1, a2, a3, 0),
         M::CAP_MUTATE => {
             // CAP_MUTATE(slot, new rights, new badge or u64::MAX): narrow only.
             let s = slot as usize;
@@ -1149,6 +1174,8 @@ mod v2 {
     pub unsafe fn has_pending_fault(_recv_fd: u64) -> bool { false }
     pub unsafe fn has_fault_waiter(_recv_fd: u64) -> bool { false }
     pub unsafe fn reply_and_resume() -> bool { false }
+    pub unsafe fn save_fault_caller() -> usize { 0 }
+    pub unsafe fn resume_tid(_tid: usize) -> bool { false }
     pub unsafe fn tcb_set_delegate(_tid: usize, _on: bool) -> bool { false }
     pub unsafe fn tcb_set_tls(_tid: usize, _base: u64) -> bool { false }
     pub unsafe fn tcb_get_tls(_tid: usize) -> Option<u64> { None }
@@ -1695,9 +1722,24 @@ mod v2 {
         if tid == 0 { return false; }
         LAST_RECV_FAULT = false;
         FAULT_REPLY_TID = 0;
+        resume_tid(tid)
+    }
+    /// Consume the pending fault-endpoint reply binding and return its tid (0 if
+    /// none). Backs TCB_SaveCaller on base-linux (deferred replies, e.g. wait4).
+    pub unsafe fn save_fault_caller() -> usize {
+        if !LAST_RECV_FAULT { return 0; }
+        let tid = FAULT_REPLY_TID;
+        if tid == 0 { return 0; }
+        LAST_RECV_FAULT = false;
+        FAULT_REPLY_TID = 0;
+        tid
+    }
+    /// Resume a task parked on its fault endpoint (one-shot reply / Reply cap).
+    pub unsafe fn resume_tid(tid: usize) -> bool {
         let i = match tid_idx(tid) { Some(i) => i, None => return false };
         if !TASKS[i].used || TASKS[i].tf_slot == 0 { return false; }
         if tf_state(TASKS[i].tf_slot) != 1 { return false; }
+        if FAULT_REPLY_TID == tid { FAULT_REPLY_TID = 0; }
         TASKS[i].fault_delivered = false;
         tf_write_state(TASKS[i].tf_slot, 2);
         futex_wake(frame_view(TASKS[i].tf_slot) + (W_STATE as u64) * 8);
