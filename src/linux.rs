@@ -1689,9 +1689,6 @@ mod v2 {
     /// Consume the pending reply capability: resume the parked task whose fault
     /// message was last received. Returns true if a task was resumed.
     pub unsafe fn note_recv_fault(is_fault: bool) { LAST_RECV_FAULT = is_fault; }
-        }
-        0
-    }
     pub unsafe fn reply_and_resume() -> bool {
         if !LAST_RECV_FAULT { return false; }
         let tid = FAULT_REPLY_TID;
