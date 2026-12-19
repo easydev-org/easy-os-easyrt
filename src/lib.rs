@@ -24,7 +24,6 @@ pub mod sys {
     pub const YIELD: u64 = 3;
     pub const SLEEP: u64 = 4;
     pub const SEND: u64 = 5;
-    pub const RECV: u64 = 6;
     pub const CALL: u64 = 7;
     pub const REPLY: u64 = 8;
     pub const REPLY_RECV: u64 = 9;
@@ -296,9 +295,11 @@ pub fn send(ep: u64, word: u64) {
     unsafe { sys::raw3(sys::SEND, ep, word, u64::MAX) };
 }
 
-/// Blocking receive of one word from endpoint `ep`.
+/// Blocking receive of one word from endpoint `ep` (via SYS_RECVV).
 pub fn recv(ep: u64) -> u64 {
-    unsafe { sys::raw3(sys::RECV, ep, 0, 0) }
+    let mut out = [0u64; 1];
+    let n = unsafe { sys::raw3(sys::RECVV, ep, out.as_mut_ptr() as u64, 1) };
+    if n == u64::MAX { u64::MAX } else if n == 0 { 0 } else { out[0] }
 }
 
 /// Blocking send of multiple words (up to MSG_WORDS) to endpoint `ep`.
