@@ -505,7 +505,26 @@ unsafe fn op(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
         // 6 Reply, 7 CNode, 8 SharedPage, 9 IrqHandler), rdx=frame size.
         // Returns the new capability slot (ALL rights, like the kernel).
         L::UNTYPED_RETYPE => {
-            let _ = (b, d, e);
+            let count = if e == 0 { 1 } else { e };
+            if c == 0 && count > 1 {
+                // Batched Frame retype: find `count` contiguous free object slots.
+                let cnt = count as usize;
+                let mut start = usize::MAX;
+                let mut run = 0usize;
+                let mut i = 0usize;
+                while i < MAX_OBJ {
+                    if OBJ[i].kind == K_FREE { run += 1; if run == cnt { start = i + 1 - cnt; break; } }
+                    else { run = 0; }
+                    i += 1;
+                }
+                if start == usize::MAX { return u64::MAX; }
+                for k in 0..cnt {
+                    let slot = match v2::frame_create() { Some(s) => s, None => return u64::MAX };
+                    OBJ[start + k] = Obj { kind: K_FRAME, a: slot as u64, len: 4096, rights: 0x1f, badge: 0 };
+                }
+                return start as u64;
+            }
+            let _ = (b, d);
             match c {
                 0 => {
                     // Frame: a 4 KiB slice of the shared backing memfd.

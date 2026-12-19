@@ -1008,6 +1008,22 @@ pub fn frame_create() -> Option<usize> {
     make_object(KIND_FRAME, CAP_READ | CAP_WRITE | CAP_GRANT)
 }
 
+/// seL4 batched Untyped_Retype: carve `count` 4 KiB Frames from the caller's
+/// Untyped capability `untyped_slot` starting at byte `offset`. The caller
+/// supplies BOTH the Untyped capability and the memory range (seL4
+/// Untyped_Retype takes the untyped cap, offset, type and numObjects); this
+/// wrapper adds no hidden arena. The retyped caps are installed in a
+/// contiguous range starting at the returned slot (ALL rights, as seL4
+/// Untyped_Retype yields). Returns the first cap slot, or None on failure.
+pub fn untyped_retype_frames(untyped_slot: usize, offset: u64, count: u64) -> Option<usize> {
+    if count == 0 || count > 256 { return None; }
+    let r = unsafe {
+        sys::invoke4(sys::inv(untyped_slot as u64, sys::m::UNTYPED_RETYPE),
+                     offset, sys::m::RT_FRAME, 0, count)
+    };
+    if r == u64::MAX { None } else { Some(r as usize) }
+}
+
 /// Create a fresh VSpace object (page-table root) and return its cap slot.
 pub fn vspace_create() -> Option<usize> {
     make_object(KIND_VSPACE, CAP_READ | CAP_WRITE | CAP_GRANT)
