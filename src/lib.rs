@@ -109,6 +109,13 @@ pub mod sys {
         pub const VSPACE_UNMAP_FRAME: u32 = 13;
         /// Explicit huge-page split (2 MiB -> 512 x 4 KiB, 1 GiB -> 512 x 2 MiB).
         pub const VSPACE_SPLIT: u32 = 14;
+        /// Batch map: (frame_slots_ptr, start_va, rights, count 1..=64). One TLB
+        /// notification for the batch; all-or-nothing; returns pages mapped or 0.
+        pub const VSPACE_MAP_RANGE: u32 = 15;
+        /// Batch unmap: (start_va, count 1..=4096). One synchronous shootdown.
+        pub const VSPACE_UNMAP_RANGE: u32 = 16;
+        /// Batch protect: (start_va, count 1..=4096, rights). One shootdown.
+        pub const VSPACE_PROTECT_RANGE: u32 = 17;
         // Frame
         pub const FRAME_MAP: u32 = 10;
         pub const FRAME_UNMAP: u32 = 11;
@@ -989,6 +996,41 @@ pub fn vspace_unmap_va(vspace_slot: usize, va: u64) -> bool {
 pub fn vspace_protect(vspace_slot: usize, va: u64, rights: u8) -> bool {
     let k = (rights & 0x0f) as u64 | if rights & CAP_EXEC != 0 { 8 } else { 0 };
     (unsafe { sys::invoke2(sys::inv(vspace_slot as u64, sys::m::VSPACE_PROTECT), va, k) }) == 1
+}
+
+/// Batch map `frame_slots` as consecutive 4 KiB pages starting at `va`
+/// (seL4 mechanism batching: one invoke + one TLB notification for the batch,
+/// each Frame cap's rights are checked by the kernel, all-or-nothing).
+/// Returns the number of pages mapped, or 0 on failure (nothing mapped).
+pub fn vspace_map_range(vspace_slot: usize, frame_slots: &[usize], va: u64, rights: u8) -> u64 {
+    if frame_slots.is_empty() || frame_slots.len() > 64 { return 0; }
+    let k = (rights & 0x0f) as u64 | if rights & CAP_EXEC != 0 { 8 } else { 0 };
+    let mut slots = [0u64; 64];
+    for (i, &s) in frame_slots.iter().enumerate() { slots[i] = s as u64; }
+    let r = unsafe {
+        sys::invoke4(sys::inv(vspace_slot as u64, sys::m::VSPACE_MAP_RANGE),
+                     slots.as_ptr() as u64, va, k, frame_slots.len() as u64)
+    };
+    if r == u64::MAX { 0 } else { r }
+}
+
+/// Batch unmap `count` consecutive 4 KiB pages starting at `va` with ONE
+/// synchronous TLB shootdown. Returns the number of pages unmapped.
+pub fn vspace_unmap_range(vspace_slot: usize, va: u64, count: u64) -> u64 {
+    let r = unsafe {
+        sys::invoke2(sys::inv(vspace_slot as u64, sys::m::VSPACE_UNMAP_RANGE), va, count)
+    };
+    if r == u64::MAX { 0 } else { r }
+}
+
+/// Batch protect `count` consecutive 4 KiB pages starting at `va` with ONE
+/// synchronous TLB shootdown. Returns the number of pages changed.
+pub fn vspace_protect_range(vspace_slot: usize, va: u64, count: u64, rights: u8) -> u64 {
+    let k = (rights & 0x0f) as u64 | if rights & CAP_EXEC != 0 { 8 } else { 0 };
+    let r = unsafe {
+        sys::invoke3(sys::inv(vspace_slot as u64, sys::m::VSPACE_PROTECT_RANGE), va, count, k)
+    };
+    if r == u64::MAX { 0 } else { r }
 }
 
 /// Explicitly split the huge (2 MiB / 1 GiB) leaf covering `va` one level

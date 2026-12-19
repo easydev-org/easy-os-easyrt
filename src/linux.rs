@@ -1130,6 +1130,45 @@ unsafe fn invoke(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
             let fr = match obj_get(a1) { Some(o) if o.kind == K_FRAME => o.a as usize, _ => return 0 };
             v2::vspace_unmap_frame(vs, fr)
         }
+        (K_VSPACE, M::VSPACE_MAP_RANGE) => {
+            // a1 = ptr to u64 frame cap slots, a2 = start VA, a3 = rights, a4 = count.
+            let vs = match obj_get(slot as u64) { Some(o) => o.a as usize, None => return u64::MAX };
+            let count = a4 as usize;
+            if count == 0 || count > 64 { return u64::MAX; }
+            let ptr = a1 as *const u64;
+            if ptr.is_null() { return u64::MAX; }
+            let mut frames = [0u64; 64];
+            for i in 0..count {
+                let fs = unsafe { core::ptr::read_volatile(ptr.add(i)) };
+                match obj_get(fs) { Some(o) if o.kind == K_FRAME => frames[i] = o.a, _ => return u64::MAX }
+            }
+            let mut n = 0u64;
+            for i in 0..count {
+                if !v2::vspace_map(vs, frames[i] as usize, a2 + (i as u64) * 4096, a3 as u8) { break; }
+                n += 1;
+            }
+            if n == count as u64 { n } else { u64::MAX }
+        }
+        (K_VSPACE, M::VSPACE_UNMAP_RANGE) => {
+            let vs = match obj_get(slot as u64) { Some(o) => o.a as usize, None => return u64::MAX };
+            let count = a2;
+            if count == 0 || count > 4096 { return u64::MAX; }
+            let mut n = 0u64;
+            for i in 0..count {
+                if v2::vspace_unmap(vs, a1 + i * 4096) { n += 1; }
+            }
+            n
+        }
+        (K_VSPACE, M::VSPACE_PROTECT_RANGE) => {
+            let vs = match obj_get(slot as u64) { Some(o) => o.a as usize, None => return u64::MAX };
+            let count = a2;
+            if count == 0 || count > 4096 { return u64::MAX; }
+            let mut n = 0u64;
+            for i in 0..count {
+                if v2::vspace_protect(vs, a1 + i * 4096, a3 as u8) { n += 1; }
+            }
+            n
+        }
         // Device caps are the fake virtio-mmio slot 2 (not in the OBJ table).
         (_, M::DEVICE_MAP) if slot == 2 => op(L::DEVICE_MAP, slot, a1, a2, a3, 0),
         _ => u64::MAX,
