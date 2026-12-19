@@ -163,8 +163,8 @@ pub mod sys {
         // Generic capability method: change the rights/badge of a capability in
         // the caller's own table (windows -> weaker only, no amplification).
         pub const CAP_MUTATE: u32 = 0x100c;
+        pub const CAP_DELETE: u32 = 0x100e;
         pub const CAP_KIND: u32 = 0x1010;
-        pub const OBJ_DESTROY: u32 = 41;
         pub const OBJ_MSR: u32 = 43;
     }
 
@@ -1316,10 +1316,18 @@ pub fn cap_objid(cap_slot: usize) -> Option<u64> {
     if r == u64::MAX { None } else { Some(r) }
 }
 
-/// Destroy the object with `objid` (revokes all caps to it). Returns the number
-/// of capabilities revoked. Used to reclaim untyped-carved objects.
-pub fn obj_destroy(objid: u64) -> u64 {
-    unsafe { sys::invoke1(sys::inv_root(sys::m::OBJ_DESTROY), objid) }
+/// Delete the object referenced by `cap_slot` and revoke every capability to it
+/// (seL4 CNode_Delete / finalise). Holding the cap is the authority. Returns the
+/// number of capabilities revoked (0 on failure).
+pub fn cap_delete(cap_slot: usize) -> u64 {
+    unsafe { sys::invoke0(sys::inv(cap_slot as u64, sys::m::CAP_DELETE)) }
+}
+
+/// Backwards-compatible helper: destroy the object referenced by the closed
+/// capability `cap_slot`. (The old id-addressed OBJ_DESTROY is gone; deletion is
+/// authorized by holding the capability.)
+pub fn obj_destroy_slot(cap_slot: usize) -> u64 {
+    cap_delete(cap_slot)
 }
 
 /// Badge of the sender of the most recently received message. Lets one server
@@ -1929,9 +1937,7 @@ pub struct SharedBuffer {
 impl Drop for SharedBuffer {
     fn drop(&mut self) {
         if self.owned {
-            if let Some(id) = cap_objid(self.cap_slot) {
-                obj_destroy(id);
-            }
+            let _ = cap_delete(self.cap_slot);
         }
     }
 }

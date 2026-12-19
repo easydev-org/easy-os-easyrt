@@ -130,7 +130,7 @@ mod L {
     pub const UNTYPED_SPLIT: u64 = 102;
     pub const GRANT: u64 = 12;
     pub const OBJ_CREATE: u64 = 20;
-    pub const OBJ_DESTROY: u64 = 21;
+    pub const CAP_DELETE: u64 = 21;
     pub const CAP_COUNT: u64 = 22;
     pub const SHARED_MAP: u64 = 24;
     pub const PUTS: u64 = 27;
@@ -637,26 +637,11 @@ unsafe fn op(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
             u64::MAX
         }
         L::CAP_OBJID => obj_get(a).map(|o| o.a).unwrap_or(u64::MAX),
-        L::OBJ_DESTROY => {
-            // Destroy by objid: find the object whose identity matches.
-            let mut found = false;
-            let mut kind = 0u64;
-            let mut slot = 0usize;
-            let mut i = 0usize;
-            while i < MAX_OBJ {
-                if OBJ[i].kind != K_FREE && match OBJ[i].kind {
-                    // Endpoint/notif ids are fds, frame ids are backing-frame
-                    // indices, vspace ids are vspace indices; all of these are
-                    // the object's identity (returned by CAP_OBJID). Other
-                    // kinds fall back to the cap slot index.
-                    K_ENDPOINT | K_NOTIF | K_FRAME | K_VSPACE => OBJ[i].a == a,
-                    _ => i as u64 == a,
-                } {
-                    kind = OBJ[i].kind; slot = i; found = true; break;
-                }
-                i += 1;
-            }
-            if !found { return 0; }
+        L::CAP_DELETE => {
+            // Destroy the object behind cap slot `a` (cap_delete emulation).
+            let slot = a as usize;
+            if slot >= MAX_OBJ || OBJ[slot].kind == K_FREE { return 0; }
+            let kind = OBJ[slot].kind;
             match kind {
                 K_FRAME => {
                     if let Some(o) = obj_get(slot as u64) { v2::frame_destroy(o.a as usize); }
@@ -948,7 +933,6 @@ unsafe fn invoke(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
             M::CAP_COUNT => op(L::CAP_COUNT, 0, 0, 0, 0, 0),
             // base-linux-only object-creation emulation (kernel ABI has no OBJ_CREATE)
             40 => op(L::OBJ_CREATE, a1, a2, a3, 0, 0),
-            M::OBJ_DESTROY => op(L::OBJ_DESTROY, a1, 0, 0, 0, 0),
             M::OBJ_MSR => op(L::MSR, a1, a2, a3, 0, 0),
             M::UNTYPED_CREATE => op(L::UNTYPED_CREATE, a1, 0, 0, 0, 0),
             M::REGION_CREATE => op(L::REGION_CREATE, a1, a2, a3, 0, 0),
@@ -1016,6 +1000,7 @@ unsafe fn invoke(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         M::CAP_DERIVE => return u64::MAX,
         M::CAP_REVOKE => return u64::MAX,
         M::CAP_OBJID => return op(L::CAP_OBJID, slot, a1, a2, a3, 0),
+        M::CAP_DELETE => return op(L::CAP_DELETE, slot, a1, a2, a3, 0),
         _ => {}
     }
     // Object-kind methods: base-linux tracks kinds in the OBJ table, so dispatch
