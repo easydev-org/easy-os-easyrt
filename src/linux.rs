@@ -59,6 +59,7 @@ mod sysnr {
     pub const SYS_FUTEX: u64 = 202;
     pub const SYS_EXIT: u64 = 60;
     pub const SYS_GETPPID: u64 = 110;
+    pub const SYS_SETSOCKOPT: u64 = 54;
     pub const SYS_SCHED_SETAFFINITY: u64 = 203;
 }
 #[cfg(target_arch = "aarch64")]
@@ -75,6 +76,7 @@ mod sysnr {
     pub const SYS_POLL: u64 = 73; pub const SYS_LSEEK: u64 = 62; pub const SYS_SOCKET: u64 = 198;
     pub const SYS_CONNECT: u64 = 203; pub const SYS_BIND: u64 = 200; pub const SYS_LISTEN: u64 = 201;
     pub const SYS_ACCEPT: u64 = 202; pub const SYS_SENDTO: u64 = 206; pub const SYS_RECVFROM: u64 = 207;
+    pub const SYS_SETSOCKOPT: u64 = 208;
     pub const SYS_GETPID: u64 = 172; pub const SYS_FCNTL: u64 = 25; pub const SYS_CLONE: u64 = 220; pub const SYS_EXECVE: u64 = 221;
     pub const SYS_MEMFD_CREATE: u64 = 279;
     pub const SYS_CLOCK_GETTIME: u64 = 113;
@@ -94,6 +96,7 @@ mod sysnr {
     pub const SYS_POLL: u64 = 73; pub const SYS_LSEEK: u64 = 62; pub const SYS_SOCKET: u64 = 198;
     pub const SYS_CONNECT: u64 = 203; pub const SYS_BIND: u64 = 200; pub const SYS_LISTEN: u64 = 201;
     pub const SYS_ACCEPT: u64 = 202; pub const SYS_SENDTO: u64 = 206; pub const SYS_RECVFROM: u64 = 207;
+    pub const SYS_SETSOCKOPT: u64 = 208;
     pub const SYS_GETPID: u64 = 172; pub const SYS_FCNTL: u64 = 25; pub const SYS_CLONE: u64 = 220; pub const SYS_EXECVE: u64 = 221;
     pub const SYS_MEMFD_CREATE: u64 = 279;
     pub const SYS_CLOCK_GETTIME: u64 = 113;
@@ -401,7 +404,7 @@ pub unsafe fn dispatch(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
         crate::sys::SEND => return op(L::SEND, a, b, c, d, e),
         crate::sys::CALL => return op(L::CALL, a, b, c, d, e),
         crate::sys::REPLY => return op(L::REPLY, a, b, c, d, e),
-        crate::sys::REPLY_RECV => return u64::MAX,
+        crate::sys::REPLY_RECV => return op(L::REPLY_RECV, a, b, c, d, e),
         crate::sys::SENDV => return op(L::SENDV, a, b, c, d, e),
         crate::sys::RECVV => return op(L::RECVV, a, b, c, d, e),
         crate::sys::RECVV_NB => return op(L::RECVV_NB, a, b, c, d, e),
@@ -523,6 +526,12 @@ unsafe fn op(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
                     if sc6(SYS_SOCKETPAIR, AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv.as_mut_ptr() as u64, 0, 0) != 0 {
                         return u64::MAX;
                     }
+                    // SO_PASSCRED (16) on both ends: receivers get SCM_CREDENTIALS
+                    // automatically, which base-linux maps to the sender's badge
+                    // (pid -> base-linux tid) for fault-endpoint messages.
+                    { let one: u32 = 1;
+                      sc6(SYS_SETSOCKOPT, sv[0] as u64, 1 /*SOL_SOCKET*/, 16, (&one) as *const u32 as u64, 4, 0);
+                      sc6(SYS_SETSOCKOPT, sv[1] as u64, 1, 16, (&one) as *const u32 as u64, 4, 0); }
                     match obj_alloc_full(K_ENDPOINT, sv[0] as u64, sv[1] as u64, 0x1f, 0) {
                         Some(s) => s as u64,
                         None => { sc1(SYS_CLOSE, sv[0] as u64); sc1(SYS_CLOSE, sv[1] as u64); u64::MAX }
@@ -733,8 +742,32 @@ unsafe fn op(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
         L::RECVV | L::RECVV_NB => {
             let dontwait = n == L::RECVV_NB;
             let max = c.min(MSG_WORDS as u64);
+            // seL4 fault-endpoint delivery: if a v2 guest task of this handler
+            // is parked with a fault / delegated syscall, enqueue its one-shot
+            // Call message on the handler-side endpoint fd and remember its tid
+            // as the message badge.
+            let mut fault_badge = 0u64;
             let mut got: i64 = -1;
-            let r = recvmsg_fd(a, b as *mut u8, (max * 8) as usize, &mut got, dontwait);
+            let mut r: i64;
+            let fault_ep = unsafe { v2::V2_ACTIVE && v2::has_fault_waiter(a) };
+            if fault_ep {
+                // This endpoint is a v2 task's fault endpoint: traps/faults are
+                // delivered from the handler side (synthesize_faults) rather than
+                // sent by a peer, so poll for one instead of blocking on recvmsg.
+                loop {
+                    unsafe { v2::synthesize_faults(a, (&mut fault_badge) as *mut u64); }
+                    if fault_badge != 0 { break; }
+                    if poll_readable(a, 0) { break; }
+                    if dontwait { break; }
+                    if !unsafe { v2::has_fault_waiter(a) } { break; }
+                    unsafe { core::arch::asm!("pause", options(nomem, nostack)); }
+                }
+                r = if fault_badge != 0 || poll_readable(a, 0) {
+                    recvmsg_fd(a, b as *mut u8, (max * 8) as usize, &mut got, true)
+                } else { 0 };
+            } else {
+                r = recvmsg_fd(a, b as *mut u8, (max * 8) as usize, &mut got, dontwait);
+            }
             if r <= 0 {
                 0
             } else {
@@ -744,8 +777,15 @@ unsafe fn op(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
                 // the fs handler) which must not steal the session call reply.
                 if max > 1 { PENDING_REPLY = a; }
                 LAST_CAP_SLOT = adopt_recv_fd(got);
-                // base-linux has no kernel capability badges: report 0.
-                if d != 0 { unsafe { core::ptr::write_volatile(d as *mut u64, 0); } }
+                // Badge: a synthesized fault-endpoint message carries the
+                // faulting tid; otherwise map the sender pid (SCM_CREDENTIALS)
+                // to a v2 task id, else 0.
+                let badge = if fault_badge != 0 { fault_badge }
+                            else if v2::V2_ACTIVE { v2::tid_for_pid(LAST_CRED_PID) } else { 0 };
+                if unsafe { v2::V2_ACTIVE } {
+                    unsafe { v2::note_recv_fault(fault_badge != 0); }
+                }
+                if d != 0 { unsafe { core::ptr::write_volatile(d as *mut u64, badge); } }
                 (r as u64) / 8
             }
         }
@@ -758,6 +798,23 @@ unsafe fn op(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
         //      `reply_fd` argument is accepted for API parity with the kernel's
         //      separate reply endpoint, but the duplex socketpair makes send/recv
         //      symmetric). ----
+        L::REPLY_RECV => {
+            // seL4 ReplyRecv: reply to the last Call (word in c) then receive the
+            // next request/event on ep (a). Returns the first word received.
+            {
+                let fd = if PENDING_REPLY != 0 { PENDING_REPLY } else { LAST_RECV_FD };
+                if fd != 0 { let _ = write_fd(fd, (&c as *const u64) as *const u8, 8); }
+            }
+            if unsafe { v2::V2_ACTIVE } { let mut b = 0u64; unsafe { v2::synthesize_faults(a, (&mut b) as *mut u64); } }
+            let mut w = [0u64; 1];
+            let mut got: i64 = -1;
+            let r = recvmsg_fd(a, w.as_mut_ptr() as *mut u8, 8, &mut got, false);
+            if r < 8 { return u64::MAX; }
+            LAST_RECV_FD = a;
+            PENDING_REPLY = a;
+            LAST_CAP_SLOT = adopt_recv_fd(got);
+            w[0]
+        }
         L::CALL | L::CALL_TIMEOUT => {
             let send_fd = a;
             let _ = b; // reply_ep: same duplex channel
@@ -832,6 +889,9 @@ unsafe fn op(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
         }
         L::CALL_STATUS => LAST_CALL_STATUS as u64,
         L::REPLY => {
+            // seL4: a Reply to a fault-endpoint message resumes the parked task
+            // (the one-shot reply capability installed with the fault Call).
+            if unsafe { v2::V2_ACTIVE && v2::reply_and_resume() } { return 0; }
             // Reply to the session caller. Prefer the fd of the last MULTI-WORD
             // receive (the session call); intervening block-driver single-word recvs
             // must not redirect it. Fall back to LAST_RECV_FD for single-word calls.
@@ -895,11 +955,35 @@ unsafe fn invoke(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
             M::TCB_TASK_STATE => if v2::V2_ACTIVE { v2::task_state(a1 as usize) as u64 } else { op(L::TASK_STATE, a1, 0, 0, 0, 0) },
             M::TCB_TASK_KILL => if v2::V2_ACTIVE { if v2::task_kill(a1 as usize) { 1 } else { u64::MAX } } else { op(L::TASK_KILL, a1, 0, 0, 0, 0) },
             M::TCB_TASK_RESUME => op(L::TASK_RESUME, a1, 0, 0, 0, 0),
-            // base-linux has no fault endpoint delivery; keep the supervised
-            // accounting so task_state reports a dead supervised child as faulted.
-            M::TCB_SET_FAULT_ENDPOINT => op(L::SET_SUPERVISOR, a1, a2, 0, 0, 0),
+            // seL4 fault endpoint: for a v2 task recorded as its mailbox fd pair
+            // (fault messages are sent on the endpoint's peer fd); v1 tasks keep
+            // the notification-supervision accounting.
+            M::TCB_SET_FAULT_ENDPOINT => {
+                let tid = a1 as usize;
+                if v2::is_v2_task(tid) {
+                    if a2 == u64::MAX || a2 == 0 {
+                        if v2::tcb_set_fault_endpoint(tid, 0, 0) { 0 } else { u64::MAX }
+                    } else {
+                        let ep = match obj_get(a2) { Some(o) if o.kind == K_ENDPOINT => o, _ => return u64::MAX };
+                        if v2::tcb_set_fault_endpoint(tid, ep.a, ep.len) { 0 } else { u64::MAX }
+                    }
+                } else {
+                    op(L::SET_SUPERVISOR, a1, a2, 0, 0, 0)
+                }
+            }
             M::TCB_SET_TIMEOUT_ENDPOINT => 0,
-            M::TCB_FAULT_INFO => u64::MAX,
+            M::TCB_FAULT_INFO => {
+                let tid = a1 as usize;
+                match v2::fault_info(tid) {
+                    Some((addr, rip, err)) => {
+                        let out = a2 as *mut u64;
+                        if out.is_null() { return u64::MAX; }
+                        *out.add(0) = addr; *out.add(1) = rip; *out.add(2) = err;
+                        1
+                    }
+                    None => u64::MAX,
+                }
+            }
             M::TCB_MAP_INTO => u64::MAX,
             M::TCB_CREATE => {
                 // a1 is a VSpace capability slot; resolve it to its vspace id.
@@ -909,7 +993,24 @@ unsafe fn invoke(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
             M::TCB_SET_DELEGATE => if v2::tcb_set_delegate(a1 as usize, a2 != 0) { 0 } else { u64::MAX },
             M::TCB_SET_TLS => if v2::tcb_set_tls(a1 as usize, a2) { 0 } else { u64::MAX },
             M::TCB_RESUME => if v2::resume_task(a1 as usize) { 1 } else { 0 },
-            M::TCB_READ_REGS | M::TCB_WRITE_REGS => u64::MAX,
+            M::TCB_READ_REGS => {
+                // (tid, out ptr, count <= TRAP_WORDS) -> n words copied or u64::MAX
+                let tid = a1 as usize;
+                let n = (a3 as usize).min(22);
+                let out = a2 as *mut u64;
+                if n == 0 { return 0; }
+                if out.is_null() { return u64::MAX; }
+                if v2::tcb_read_regs(tid, out, n) { n as u64 } else { u64::MAX }
+            }
+            M::TCB_WRITE_REGS => {
+                // (tid, in ptr, count <= TRAP_WORDS) -> n words written or u64::MAX
+                let tid = a1 as usize;
+                let n = (a3 as usize).min(22);
+                let inp = a2 as *const u64;
+                if n == 0 { return 0; }
+                if inp.is_null() { return u64::MAX; }
+                if v2::tcb_write_regs(tid, inp, n) { n as u64 } else { u64::MAX }
+            }
             M::TCB_SET_SPACE => {
                 let vspace = match obj_get(a2) { Some(o) if o.kind == K_VSPACE => o.a as usize, _ => return u64::MAX };
                 if v2::tcb_set_space(a1 as usize, vspace) { 0 } else { u64::MAX }
@@ -1037,7 +1138,17 @@ mod v2 {
     pub unsafe fn vspace_protect(_vspace: usize, _va: u64, _rights: u8) -> bool { false }
     pub unsafe fn vspace_unmap_frame(_vspace: usize, _frame: usize) -> u64 { 0 }
     pub unsafe fn tcb_create(_vspace: usize, _entry: u64, _stack_top: u64, _arg: u64) -> Option<usize> { None }
-    pub unsafe fn tcb_set_trap_frame(_tid: usize, _frame_slot: usize) -> bool { false }
+    pub unsafe fn tcb_set_fault_endpoint(_tid: usize, _send_fd: u64, _recv_fd: u64) -> bool { false }
+    pub unsafe fn is_v2_task(_tid: usize) -> bool { false }
+    pub unsafe fn fault_info(_tid: usize) -> Option<(u64, u64, u64)> { None }
+    pub unsafe fn tcb_read_regs(_tid: usize, _out: *mut u64, _n: usize) -> bool { false }
+    pub unsafe fn tcb_write_regs(_tid: usize, _inp: *const u64, _n: usize) -> bool { false }
+    pub unsafe fn tid_for_pid(_pid: i32) -> u64 { 0 }
+    pub unsafe fn note_recv_fault(_is_fault: bool) {}
+    pub unsafe fn synthesize_faults(_recv_fd: u64, _out_badge: *mut u64) {}
+    pub unsafe fn has_pending_fault(_recv_fd: u64) -> bool { false }
+    pub unsafe fn has_fault_waiter(_recv_fd: u64) -> bool { false }
+    pub unsafe fn reply_and_resume() -> bool { false }
     pub unsafe fn tcb_set_delegate(_tid: usize, _on: bool) -> bool { false }
     pub unsafe fn tcb_set_tls(_tid: usize, _base: u64) -> bool { false }
     pub unsafe fn tcb_get_tls(_tid: usize) -> Option<u64> { None }
@@ -1138,18 +1249,27 @@ mod v2 {
     pub struct TaskEnt {
         pub used: bool,
         pub vspace: usize,
-        pub tf_slot: usize,
+        pub tf_slot: usize,   // internal backing page holding this TCB's register context
         pub entry: u64,
         pub rsp: u64,
         pub tls: u64,
         pub delegate: bool,
         pub pid: i64,
         pub started: bool,
+        pub fault_send: u64,  // peer fd of the fault endpoint (where fault msgs go)
+        pub fault_recv: u64,  // handler-side fd the fault endpoint is read from
+        pub fault_delivered: bool,
+        pub regs_valid: bool, // register context seeded by TCB_WRITE_REGS
     }
     const EMPTY_TASK: TaskEnt = TaskEnt {
         used: false, vspace: 0, tf_slot: 0, entry: 0, rsp: 0, tls: 0,
         delegate: false, pid: 0, started: false,
+        fault_send: 0, fault_recv: 0, fault_delivered: false, regs_valid: false,
     };
+    // Task whose fault-endpoint message was just consumed; the next SYS_REPLY /
+    // SYS_REPLY_RECV resumes it (the emulated one-shot reply capability). 0 = none.
+    static mut FAULT_REPLY_TID: usize = 0;
+    static mut LAST_RECV_FAULT: bool = false;
     static mut TASKS: [TaskEnt; MAX_TASKS] = [EMPTY_TASK; MAX_TASKS];
     static mut VSPACES: [bool; MAX_VSPACES] = [false; MAX_VSPACES];
     static mut VSPACE_NEXT: usize = 1;
@@ -1423,9 +1543,19 @@ mod v2 {
     // ---- tasks ----
     pub unsafe fn tcb_create(vspace: usize, entry: u64, stack_top: u64, _arg: u64) -> Option<usize> {
         if vspace == 0 || vspace >= MAX_VSPACES || !VSPACES[vspace] { return None; }
+        // Every TCB owns an internal register-context page (the seL4 register
+        // model; TCB_READ_REGS / TCB_WRITE_REGS read and write it).
+        let tf_slot = match frame_create() { Some(s) => s, None => return None };
         for i in 0..MAX_TASKS {
             if !TASKS[i].used {
-                TASKS[i] = TaskEnt { used: true, vspace, tf_slot: 0, entry, rsp: stack_top, tls: 0, delegate: false, pid: 0, started: false };
+                TASKS[i] = TaskEnt { used: true, vspace, tf_slot, entry, rsp: stack_top, tls: 0, delegate: false, pid: 0, started: false,
+                                     fault_send: 0, fault_recv: 0, fault_delivered: false, regs_valid: false };
+                // Initial register frame from entry/stack (until TCB_WRITE_REGS seeds it).
+                let tf = frame_view(tf_slot) as *mut u64;
+                for k in 0..22 { core::ptr::write_volatile(tf.add(k), 0); }
+                core::ptr::write_volatile(tf.add(W_RIP), entry);
+                core::ptr::write_volatile(tf.add(W_RSP), stack_top);
+                core::ptr::write_volatile(tf.add(W_RFLAGS), 0x202);
                 set_blocked(i + 1, false);
                 return Some(i + 1);
             }
@@ -1436,9 +1566,145 @@ mod v2 {
     fn tid_idx(tid: usize) -> Option<usize> {
         if tid == 0 || tid > MAX_TASKS { None } else { Some(tid - 1) }
     }
-    pub unsafe fn tcb_set_trap_frame(tid: usize, frame_slot: usize) -> bool {
-        if let Some(i) = tid_idx(tid) { if TASKS[i].used { TASKS[i].tf_slot = frame_slot; return true; } }
+    /// True if `tid` names a v2 TCB (tasks created with TCB_CREATE).
+    pub unsafe fn is_v2_task(tid: usize) -> bool {
+        match tid_idx(tid) { Some(i) => TASKS[i].used, None => false }
+    }
+    /// seL4 TCB_SetFaultEndpoint: record the endpoint's two fds; faults and
+    /// delegated syscalls of this task are delivered as messages on the
+    /// handler-side fd (`recv_fd`), sent through its peer (`send_fd`).
+    pub unsafe fn tcb_set_fault_endpoint(tid: usize, a: u64, len: u64) -> bool {
+        let i = match tid_idx(tid) { Some(i) => i, None => return false };
+        if !TASKS[i].used { return false; }
+        if a == 0 && len == 0 { TASKS[i].fault_send = 0; TASKS[i].fault_recv = 0; return true; }
+        TASKS[i].fault_recv = a;
+        TASKS[i].fault_send = len;
+        TASKS[i].fault_delivered = false;
+        true
+    }
+    pub unsafe fn fault_info(tid: usize) -> Option<(u64, u64, u64)> {
+        let i = match tid_idx(tid) { Some(i) => i, None => return None };
+        if !TASKS[i].used || TASKS[i].tf_slot == 0 { return None; }
+        let tf = frame_view(TASKS[i].tf_slot) as *const u64;
+        if tf_state(TASKS[i].tf_slot) != 1 { return None; }
+        let kind = core::ptr::read_volatile(tf.add(W_EVENT));
+        if kind == 3 { return None; } // delegated syscall, not a fault
+        Some((core::ptr::read_volatile(tf.add(W_FAULT_ADDR)),
+              core::ptr::read_volatile(tf.add(W_FAULT_PC)),
+              core::ptr::read_volatile(tf.add(W_FAULT_ERR))))
+    }
+    /// seL4 TCB_ReadRegisters: copy the task's register context (<= 22 words).
+    pub unsafe fn tcb_read_regs(tid: usize, out: *mut u64, n: usize) -> bool {
+        let i = match tid_idx(tid) { Some(i) => i, None => return false };
+        if !TASKS[i].used || TASKS[i].tf_slot == 0 { return false; }
+        let tf = frame_view(TASKS[i].tf_slot) as *const u64;
+        let k = n.min(22);
+        for j in 0..k { *out.add(j) = core::ptr::read_volatile(tf.add(j)); }
+        true
+    }
+    /// seL4 TCB_WriteRegisters: write the task's register context (<= 22 words).
+    /// Also seeds a fresh task's initial register frame.
+    pub unsafe fn tcb_write_regs(tid: usize, inp: *const u64, n: usize) -> bool {
+        let i = match tid_idx(tid) { Some(i) => i, None => return false };
+        if !TASKS[i].used || TASKS[i].tf_slot == 0 { return false; }
+        let tf = frame_view(TASKS[i].tf_slot) as *mut u64;
+        let k = n.min(22);
+        for j in 0..k { core::ptr::write_volatile(tf.add(j), *inp.add(j)); }
+        TASKS[i].regs_valid = true;
+        true
+    }
+    /// Badge for fault-endpoint messages: map the sender pid (SCM_CREDENTIALS)
+    /// to the base-linux task id (0 if not a v2 task).
+    pub unsafe fn tid_for_pid(pid: i32) -> u64 {
+        if pid <= 0 { return 0; }
+        for i in 0..MAX_TASKS {
+            if TASKS[i].used && TASKS[i].started && TASKS[i].pid == pid as i64 { return (i + 1) as u64; }
+        }
+        0
+    }
+    /// Deliver pending guest traps/faults as seL4 fault-endpoint messages on the
+    /// endpoint's handler-side fd. Called before a handler blocks/polls on an
+    /// endpoint fd: any parked task whose fault endpoint is `recv_fd` gets its
+    /// one-shot Call message written into the socketpair (badge = tid via
+    /// SCM_CREDENTIALS is replaced by the explicit wait: the handler reads the
+    /// tid from the credentials of the sender process; the monitor runs in the
+    /// guest's process so write_fd from the parent carries the parent's pid —
+    /// instead we send the tid as a badge word in the message header? No: the
+    /// kernel stamps the badge; here the parent is the sender, so we keep a
+    /// side table mapping the message's YIELD: the badge is delivered via the
+    /// sender-side pid of a helper... simplest faithful emulation: record the
+    /// last delivered tid in FAULT_REPLY_TID and return it as the receive badge
+    /// for the message just enqueued.)
+    pub unsafe fn synthesize_faults(recv_fd: u64, out_badge: *mut u64) {
+        if recv_fd == 0 { return; }
+        // Do not jump ahead of an already-queued IPC message (e.g. a Call).
+        if super::poll_readable(recv_fd, 0) { return; }
+        for i in 0..MAX_TASKS {
+            if !TASKS[i].used || !TASKS[i].started { continue; }
+            if TASKS[i].fault_recv != recv_fd || TASKS[i].fault_send == 0 || TASKS[i].fault_delivered { continue; }
+            let tf_slot = TASKS[i].tf_slot;
+            if tf_slot == 0 || tf_state(tf_slot) != 1 { continue; }
+            let tf = frame_view(tf_slot) as *const u64;
+            let kind = core::ptr::read_volatile(tf.add(W_EVENT));
+            let addr = core::ptr::read_volatile(tf.add(W_FAULT_ADDR));
+            let rip  = core::ptr::read_volatile(tf.add(W_FAULT_PC));
+            let err  = core::ptr::read_volatile(tf.add(W_FAULT_ERR));
+            let msg = [kind, addr, rip, err];
+            let r = crate::linux::write_fd(TASKS[i].fault_send, msg.as_ptr() as *const u8, 32);
+            if r == 32 {
+                TASKS[i].fault_delivered = true;
+                FAULT_REPLY_TID = i + 1;
+                LAST_RECV_FAULT = true;
+                if !out_badge.is_null() { *out_badge = (i + 1) as u64; }
+            }
+            return;
+        }
+    }
+    /// True if a fault-endpoint message for `recv_fd` is pending in the task table
+    /// (used by the non-blocking poll path to decide without blocking).
+    /// True if `recv_fd` is the fault endpoint of at least one started task
+    /// (so a blocking receive should poll for its trap/fault instead of sleeping
+    /// forever: faults are synthesized by the handler side, not sent by a peer).
+    pub unsafe fn has_fault_waiter(recv_fd: u64) -> bool {
+        if recv_fd == 0 { return false; }
+        for i in 0..MAX_TASKS {
+            if TASKS[i].used && TASKS[i].started && TASKS[i].fault_recv == recv_fd && TASKS[i].fault_send != 0 {
+                if TASKS[i].pid != 0 || TASKS[i].used { return true; }
+            }
+        }
         false
+    }
+    pub unsafe fn has_pending_fault(recv_fd: u64) -> bool {
+        if recv_fd == 0 { return false; }
+        for i in 0..MAX_TASKS {
+            if TASKS[i].used && TASKS[i].started && TASKS[i].fault_recv == recv_fd
+                && TASKS[i].fault_send != 0 && !TASKS[i].fault_delivered {
+                let tf_slot = TASKS[i].tf_slot;
+                if tf_slot == 0 || tf_state(tf_slot) != 1 { continue; }
+                return true;
+            }
+        }
+        false
+    }
+    /// Consume the pending reply capability: resume the parked task whose fault
+    /// message was last received. Returns true if a task was resumed.
+    pub unsafe fn note_recv_fault(is_fault: bool) { LAST_RECV_FAULT = is_fault; }
+        }
+        0
+    }
+    pub unsafe fn reply_and_resume() -> bool {
+        if !LAST_RECV_FAULT { return false; }
+        let tid = FAULT_REPLY_TID;
+        if tid == 0 { return false; }
+        LAST_RECV_FAULT = false;
+        FAULT_REPLY_TID = 0;
+        let i = match tid_idx(tid) { Some(i) => i, None => return false };
+        if !TASKS[i].used || TASKS[i].tf_slot == 0 { return false; }
+        if tf_state(TASKS[i].tf_slot) != 1 { return false; }
+        TASKS[i].fault_delivered = false;
+        tf_write_state(TASKS[i].tf_slot, 2);
+        futex_wake(frame_view(TASKS[i].tf_slot) + (W_STATE as u64) * 8);
+        true
     }
     pub unsafe fn tcb_set_delegate(tid: usize, on: bool) -> bool {
         if let Some(i) = tid_idx(tid) { if TASKS[i].used { TASKS[i].delegate = on; return true; } }
@@ -1494,7 +1760,9 @@ mod v2 {
             let st = tf_state(tf);
             if st == 1 {
                 let ev = core::ptr::read_volatile((frame_view(tf) as *const u64).add(W_EVENT));
-                return if ev == 2 { 4 } else { 6 };
+                // seL4 fault-endpoint message kinds: 1=VM fault, 2=user exception
+                // (public state TASK_FAULTED=4), 3=delegated syscall (6).
+                return if ev == 3 { 6 } else { 4 };
             }
             if st == 3 { return 3; }
         }
@@ -1523,15 +1791,16 @@ mod v2 {
         true
     }
 
-    /// Resume a parked task: state=2 and wake it.
+    /// Resume a parked task: state=2 and wake it (seL4 TCB_Resume on a thread
+    /// parked on a fault-endpoint/delegated-syscall event).
     pub unsafe fn resume_task(tid: usize) -> bool {
         let i = match tid_idx(tid) { Some(i) => i, None => return false };
         if !TASKS[i].used { return false; }
         let tf = TASKS[i].tf_slot;
         if tf == 0 { return false; }
         if tf_state(tf) != 1 { return false; }
-        let sel = core::ptr::addr_of!(SELECTOR) as u64;
-        let _ = sel;
+        if FAULT_REPLY_TID == tid { FAULT_REPLY_TID = 0; }
+        TASKS[i].fault_delivered = false;
         tf_write_state(tf, 2);
         futex_wake(frame_view(tf) + (W_STATE as u64) * 8);
         true
@@ -1681,15 +1950,17 @@ mod v2 {
         // Allow the monitor's own syscalls while we handle the trap.
         core::ptr::write_volatile(core::ptr::addr_of_mut!(SELECTOR), 0);
         if is_fault {
-            core::ptr::write_volatile(tf.add(W_EVENT), 2);
+            // kind: 1 = VM fault (addr != 0), 2 = user exception (addr == 0)
+            core::ptr::write_volatile(tf.add(W_EVENT), if fault_addr != 0 { 1 } else { 2 });
             core::ptr::write_volatile(tf.add(W_FAULT_ADDR), fault_addr);
             core::ptr::write_volatile(tf.add(W_FAULT_ERR), fault_err);
             core::ptr::write_volatile(tf.add(W_FAULT_PC), fault_pc);
         } else {
-            core::ptr::write_volatile(tf.add(W_EVENT), 1);
+            // kind 3 = delegated syscall (fault-endpoint message kind 3)
+            core::ptr::write_volatile(tf.add(W_EVENT), 3);
             core::ptr::write_volatile(tf.add(W_FAULT_ADDR), 0);
             core::ptr::write_volatile(tf.add(W_FAULT_ERR), 0);
-            core::ptr::write_volatile(tf.add(W_FAULT_PC), 0);
+            core::ptr::write_volatile(tf.add(W_FAULT_PC), core::ptr::read_volatile(g.add(G_RIP)));
         }
         gregs_to_tf(g, tf);
         // Park and notify the server.
@@ -1776,8 +2047,9 @@ mod v2 {
         // TLS base.
         if t.tls != 0 { sc6(SYS_ARCH_PRCTL, 0x1002, t.tls, 0, 0, 0, 0); }
         let tf = tf_words(MON_TF_VA);
-        // Initial register frame: if the trap frame already has a RIP (fork
-        // child), use it verbatim; otherwise emit the TCB_CREATE entry/rsp.
+        // TCB register context: seeded via TCB_WRITE_REGS (regs_valid) or the
+        // TCB_CREATE entry/rsp written into the page at creation. Only synthesise
+        // entry/rsp here if the page is still empty.
         if core::ptr::read_volatile(tf.add(W_RIP)) == 0 {
             for i in 0..22 { core::ptr::write_volatile(tf.add(i), 0); }
             core::ptr::write_volatile(tf.add(W_RIP), t.entry);
@@ -1932,23 +2204,42 @@ unsafe fn sendmsg_fd(sock: u64, fd: i64, buf: *const u8, len: usize) -> i64 {
 /// Receive up to `max` bytes into `buf` on `sock`; if an SCM_RIGHTS fd arrives,
 /// store it in `*got_fd` (-1 otherwise). `dontwait` sets MSG_DONTWAIT (0x40).
 /// Returns bytes received (<0 on error, 0/negative-would-block when dontwait).
+static mut LAST_CRED_PID: i32 = 0;
 unsafe fn recvmsg_fd(sock: u64, buf: *mut u8, max: usize, got_fd: &mut i64, dontwait: bool) -> i64 {
     *got_fd = -1;
+    LAST_CRED_PID = 0;
     let mut iov = IoVec { base: buf as u64, len: max as u64 };
-    let mut cbuf = [0u8; 32];
+    let mut cbuf = [0u8; 64];
     // NOTE: MSG_DONTWAIT is the recvmsg SYSCALL FLAGS argument (3rd), NOT
     // msghdr.msg_flags (an output field). Passing it in msg_flags leaves the call
     // BLOCKING — which deadlocked a server's non-blocking recvv_nb poll loop.
     let mut mh = MsgHdr {
         name: 0, namelen: 0, _pad0: 0,
         iov: (&mut iov) as *mut IoVec as u64, iovlen: 1,
-        control: cbuf.as_mut_ptr() as u64, controllen: 32,
+        control: cbuf.as_mut_ptr() as u64, controllen: 64,
         flags: 0, _pad1: 0,
     };
     let sysflags: u64 = if dontwait { 0x40 } else { 0 }; // MSG_DONTWAIT vs 0
     let r = sc6(SYS_RECVMSG, sock, (&mut mh) as *mut MsgHdr as u64, sysflags, 0, 0, 0);
-    if r > 0 && mh.controllen >= 24 {
-        *got_fd = *(cbuf.as_ptr().add(16) as *const i32) as i64;
+    if r > 0 {
+        // Walk the control messages: SCM_RIGHTS (1) -> fd, SCM_CREDENTIALS (2)
+        // -> sender pid (struct ucred { pid, uid, gid }).
+        let mut off = 0usize;
+        let clen = (mh.controllen as usize).min(64);
+        while off + 16 <= clen {
+            let cmsg_len = *(cbuf.as_ptr().add(off) as *const u64) as usize;
+            let cmsg_level = *(cbuf.as_ptr().add(off + 8) as *const i32);
+            let cmsg_type = *(cbuf.as_ptr().add(off + 12) as *const i32);
+            if cmsg_len < 16 || off + cmsg_len > clen { break; }
+            if cmsg_level == 1 /*SOL_SOCKET*/ {
+                if cmsg_type == 1 /*SCM_RIGHTS*/ && cmsg_len >= 20 {
+                    *got_fd = *(cbuf.as_ptr().add(off + 16) as *const i32) as i64;
+                } else if cmsg_type == 2 /*SCM_CREDENTIALS*/ && cmsg_len >= 28 {
+                    LAST_CRED_PID = *(cbuf.as_ptr().add(off + 16) as *const i32);
+                }
+            }
+            off += (cmsg_len + 7) & !7;
+        }
     }
     r
 }

@@ -92,6 +92,9 @@ run session  "$HERE/session_rpc.rs"       10485765
 run_spawn spawn "$HERE/a3_server.rs" "$HERE/a3_launch.rs" a3_server_img.rs A3_SERVER 10485766
 # A3 named: spawn a service that resolves its endpoint BY NAME across exec.
 run_spawn a3named "$HERE/a3named_server.rs" "$HERE/a3named_launch.rs" a3named_server_img.rs A3_NAMED_SERVER 10485767
+# v2 fault endpoint: TCB_CREATE guest fault delivered as a fault Call (badge=tid),
+# TCB_READ_REGS/WRITE_REGS + SYS_REPLY resume (seL4 delegation model on base-linux).
+run v2fault  "$HERE/v2_fault.rs"          10485769
 
 if [ "$fail" -eq 0 ]; then
   echo "BASELINUX_ALL_PASS"
