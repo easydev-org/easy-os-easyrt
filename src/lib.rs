@@ -403,39 +403,53 @@ pub fn last_cap_slot() -> i64 {
 /// bitmap so a wrapped cursor can retype it again.
 #[cfg(not(target_os = "linux"))]
 fn make_object(kind: u64, rights: u8) -> Option<usize> {
-    const MAX_ARENAS: usize = 256;
-    const ARENA_PAGES: u64 = 8;
+    // Large enough for real linuxserver workloads (jq creates 5129 live Frames):
+    // 1024 arenas x 64 pages = 65536 object slots. Arenas are allocated large
+    // (64 pages) and fall back to 32/16/8/4/2/1 under PMM fragmentation.
+    const MAX_ARENAS: usize = 1024;
+    const ARENA_PAGES: u64 = 64;
     static mut ARENAS: [usize; MAX_ARENAS] = [usize::MAX; MAX_ARENAS];
     static mut ACAP: [u64; MAX_ARENAS] = [0; MAX_ARENAS];
     static mut CURSOR: usize = 0;
     let total = MAX_ARENAS * (ARENA_PAGES as usize);
+    let mut new_arena = false;
     for _ in 0..total {
         let idx = unsafe { CURSOR };
         unsafe { CURSOR = (CURSOR + 1) % total; }
         let ai = idx / (ARENA_PAGES as usize);
         let page = (idx % (ARENA_PAGES as usize)) as u64;
-        let stale = {
-            let a = unsafe { ARENAS[ai] };
-            a == usize::MAX || unsafe { sys::invoke1(sys::inv(a as u64, sys::m::CAP_KIND), a as u64) } != 7
-        };
-        let u = unsafe {
-            if stale {
-                let mut cap = ARENA_PAGES;
-                let mut nu = untyped_create(ARENA_PAGES);
-                if nu.is_none() { nu = untyped_create(4); cap = 4; }
-                if nu.is_none() { nu = untyped_create(2); cap = 2; }
-                if nu.is_none() { nu = untyped_create(1); cap = 1; }
-                match nu {
-                    Some(s) => { ARENAS[ai] = s; ACAP[ai] = cap; s }
-                    None => return None,
-                }
-            } else { ARENAS[ai] }
-        };
+        let u = unsafe { ARENAS[ai] };
+        if u == usize::MAX || unsafe { ACAP[ai] } == 0 {
+            // Allocate a new arena (largest contiguous run that fits).
+            let mut cap = ARENA_PAGES;
+            let mut nu = untyped_create(ARENA_PAGES);
+            if nu.is_none() { nu = untyped_create(32); cap = 32; }
+            if nu.is_none() { nu = untyped_create(16); cap = 16; }
+            if nu.is_none() { nu = untyped_create(8); cap = 8; }
+            if nu.is_none() { nu = untyped_create(4); cap = 4; }
+            if nu.is_none() { nu = untyped_create(2); cap = 2; }
+            if nu.is_none() { nu = untyped_create(1); cap = 1; }
+            let nu = match nu { Some(s) => s, None => return None };
+            unsafe { ARENAS[ai] = nu; ACAP[ai] = cap; }
+            unsafe { CURSOR = ai * (ARENA_PAGES as usize); } // retry this arena at page 0
+            continue;
+        }
         if page >= unsafe { ACAP[ai] } { continue; }
         let c = unsafe {
             sys::invoke3(sys::inv(u as u64, sys::m::UNTYPED_RETYPE), page * FRAME_SIZE_4K, kind, 0)
         };
-        if c == u64::MAX { continue; }
+        if c == u64::MAX {
+            // The page is occupied (or the arena cap slot became stale). Only on
+            // failure check whether the arena is still an Untyped cap; if stale,
+            // drop it so a fresh arena is allocated on the next pass. This keeps
+            // the hot path to 2 invokes (retype + mutate) instead of 3.
+            if unsafe { sys::invoke1(sys::inv(u as u64, sys::m::CAP_KIND), u as u64) } != 7 {
+                unsafe { ARENAS[ai] = usize::MAX; ACAP[ai] = 0; }
+                let _ = new_arena;
+                new_arena = true;
+            }
+            continue;
+        }
         // Weaken the retyped cap to the caller's requested rights (no amplification).
         if rights != 0 && unsafe { sys::invoke2(sys::inv(c, sys::m::CAP_MUTATE), rights as u64, u64::MAX) } != 0 {
             return None;
