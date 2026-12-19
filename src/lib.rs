@@ -51,11 +51,9 @@ pub mod sys {
     pub mod m {
         // generic cap methods (any cap slot)
         pub const CAP_COPY: u32 = 0x1001;
-        pub const CAP_COPY_NAMED: u32 = 0x1002;
         pub const CAP_DERIVE: u32 = 0x1003;
         pub const CAP_REVOKE: u32 = 0x1004;
         pub const CAP_FIND: u32 = 0x1005;
-        pub const CAP_FIND_NAME: u32 = 0x1006;
         pub const CAP_OBJID: u32 = 0x1007;
         pub const CAP_LAST: u32 = 0x1008;
         pub const CAP_COUNT: u32 = 0x1009;
@@ -1421,27 +1419,260 @@ pub fn cap_copy(src_slot: usize, target: usize, rights: u8) -> Option<usize> {
     if r == u64::MAX { None } else { Some(r as usize) }
 }
 
-/// Grants the capability in `src_slot` to `target`, tagging it with the NAME `name`.
-/// The receiver resolves it with `endpoint_named(name)` — independent of the grant
-/// ORDER (no ordinals). Rights (low 32) and the name-hash (high 32) ride in one word.
+/// seL4 CNode_Copy / CNode_Mint: copy `src_slot` into task `target` at the
+/// caller-chosen destination slot `dest` with `rights` and an explicit `badge`
+/// (0 = keep the source badge). Returns Some(dest) on success.
+pub fn cap_mint_at(src_slot: usize, target: usize, dest: usize, rights: u8, badge: u64) -> Option<usize> {
+    let r = unsafe {
+        sys::invoke4(sys::inv(src_slot as u64, sys::m::CAP_COPY), target as u64, rights as u64, badge, dest as u64)
+    };
+    if r == u64::MAX || r != dest as u64 { None } else { Some(dest) }
+}
+
+// ---- Named capabilities as a CNode slot convention (ring-3 only) ---------
+// Services agree on capability names, but naming is a pure ring-3 convention:
+// each well-known name maps to a FIXED slot number (see NAMED_TABLE below), and
+// grants place the capability there with `cap_copy_named` (CAP_M_COPY to an
+// explicit destination slot). A receiver just looks at its slot — same idea as
+// a static capDL slot address. The microkernel has no notion of names or hashes.
+/// Fixed CNode slots for named capabilities (ring-3 convention only; the
+/// kernel has no name/hash awareness). Both granter and receiver derive the
+/// same slot from the name, so no kernel-side name lookup is needed.
+pub const NAMED_BASE: usize = 1024;
+pub const NAMED_DYNAMIC_BASE: usize = NAMED_BASE + 512;
+pub const NAMED_DYNAMIC_LEN: usize = 1024;
+
+/// Stable name -> fixed slot table (sorted). Covers every capability name the
+/// system's services agree on (manifest interfaces, endpoint contracts,
+/// generated scratch pages). Unknown names hash into a fallback range.
+pub const NAMED_TABLE: &[(&[u8], u16)] = &[
+    (b"a", 0),
+    (b"b", 1),
+    (b"blk-data", 2),
+    (b"blk-data-rw", 3),
+    (b"blk-device", 4),
+    (b"blk-queue", 5),
+    (b"blk-rep", 6),
+    (b"blk-req", 7),
+    (b"c", 8),
+    (b"calc-req", 9),
+    (b"client-ep-recv", 10),
+    (b"client-ep-send", 11),
+    (b"compositor", 12),
+    (b"disk-region", 13),
+    (b"display-notif-recv", 14),
+    (b"display-notif-send", 15),
+    (b"dyn", 16),
+    (b"echo", 17),
+    (b"echo2", 18),
+    (b"framebuffer-rw", 19),
+    (b"fs-ctl-page-rw", 20),
+    (b"fs-open", 21),
+    (b"fs-open-send", 22),
+    (b"gpu-device", 23),
+    (b"guest-ram-region", 24),
+    (b"init-ctl", 25),
+    (b"input", 26),
+    (b"input-cfg-page", 27),
+    (b"input-device", 28),
+    (b"input-notif-recv", 29),
+    (b"input-notif-send", 30),
+    (b"input-ring-rw", 31),
+    (b"irq-notif-recv", 32),
+    (b"manifest-ctl", 33),
+    (b"manifest-region", 34),
+    (b"net", 35),
+    (b"net-device", 36),
+    (b"notif", 37),
+    (b"rep", 38),
+    (b"req", 39),
+    (b"scratch-page-rw", 40),
+    (b"scratch-page-rw.0", 41),
+    (b"scratch-page-rw.1", 42),
+    (b"scratch-page-rw.10", 43),
+    (b"scratch-page-rw.11", 44),
+    (b"scratch-page-rw.12", 45),
+    (b"scratch-page-rw.13", 46),
+    (b"scratch-page-rw.14", 47),
+    (b"scratch-page-rw.15", 48),
+    (b"scratch-page-rw.16", 49),
+    (b"scratch-page-rw.17", 50),
+    (b"scratch-page-rw.18", 51),
+    (b"scratch-page-rw.19", 52),
+    (b"scratch-page-rw.2", 53),
+    (b"scratch-page-rw.20", 54),
+    (b"scratch-page-rw.21", 55),
+    (b"scratch-page-rw.22", 56),
+    (b"scratch-page-rw.23", 57),
+    (b"scratch-page-rw.24", 58),
+    (b"scratch-page-rw.25", 59),
+    (b"scratch-page-rw.26", 60),
+    (b"scratch-page-rw.27", 61),
+    (b"scratch-page-rw.28", 62),
+    (b"scratch-page-rw.29", 63),
+    (b"scratch-page-rw.3", 64),
+    (b"scratch-page-rw.30", 65),
+    (b"scratch-page-rw.31", 66),
+    (b"scratch-page-rw.32", 67),
+    (b"scratch-page-rw.33", 68),
+    (b"scratch-page-rw.34", 69),
+    (b"scratch-page-rw.35", 70),
+    (b"scratch-page-rw.36", 71),
+    (b"scratch-page-rw.37", 72),
+    (b"scratch-page-rw.38", 73),
+    (b"scratch-page-rw.39", 74),
+    (b"scratch-page-rw.4", 75),
+    (b"scratch-page-rw.40", 76),
+    (b"scratch-page-rw.41", 77),
+    (b"scratch-page-rw.42", 78),
+    (b"scratch-page-rw.43", 79),
+    (b"scratch-page-rw.44", 80),
+    (b"scratch-page-rw.45", 81),
+    (b"scratch-page-rw.46", 82),
+    (b"scratch-page-rw.47", 83),
+    (b"scratch-page-rw.48", 84),
+    (b"scratch-page-rw.49", 85),
+    (b"scratch-page-rw.5", 86),
+    (b"scratch-page-rw.50", 87),
+    (b"scratch-page-rw.51", 88),
+    (b"scratch-page-rw.52", 89),
+    (b"scratch-page-rw.53", 90),
+    (b"scratch-page-rw.54", 91),
+    (b"scratch-page-rw.55", 92),
+    (b"scratch-page-rw.56", 93),
+    (b"scratch-page-rw.57", 94),
+    (b"scratch-page-rw.58", 95),
+    (b"scratch-page-rw.59", 96),
+    (b"scratch-page-rw.6", 97),
+    (b"scratch-page-rw.60", 98),
+    (b"scratch-page-rw.61", 99),
+    (b"scratch-page-rw.62", 100),
+    (b"scratch-page-rw.63", 101),
+    (b"scratch-page-rw.64", 102),
+    (b"scratch-page-rw.65", 103),
+    (b"scratch-page-rw.66", 104),
+    (b"scratch-page-rw.67", 105),
+    (b"scratch-page-rw.68", 106),
+    (b"scratch-page-rw.69", 107),
+    (b"scratch-page-rw.7", 108),
+    (b"scratch-page-rw.70", 109),
+    (b"scratch-page-rw.71", 110),
+    (b"scratch-page-rw.72", 111),
+    (b"scratch-page-rw.73", 112),
+    (b"scratch-page-rw.74", 113),
+    (b"scratch-page-rw.75", 114),
+    (b"scratch-page-rw.76", 115),
+    (b"scratch-page-rw.77", 116),
+    (b"scratch-page-rw.78", 117),
+    (b"scratch-page-rw.79", 118),
+    (b"scratch-page-rw.8", 119),
+    (b"scratch-page-rw.80", 120),
+    (b"scratch-page-rw.81", 121),
+    (b"scratch-page-rw.82", 122),
+    (b"scratch-page-rw.83", 123),
+    (b"scratch-page-rw.84", 124),
+    (b"scratch-page-rw.85", 125),
+    (b"scratch-page-rw.86", 126),
+    (b"scratch-page-rw.87", 127),
+    (b"scratch-page-rw.88", 128),
+    (b"scratch-page-rw.89", 129),
+    (b"scratch-page-rw.9", 130),
+    (b"scratch-page-rw.90", 131),
+    (b"scratch-page-rw.91", 132),
+    (b"scratch-page-rw.92", 133),
+    (b"scratch-page-rw.93", 134),
+    (b"scratch-page-rw.94", 135),
+    (b"scratch-page-rw.95", 136),
+    (b"scratch-page-rw.96", 137),
+    (b"scratch-page-rw.97", 138),
+    (b"scratch-page-rw.98", 139),
+    (b"scratch-page-rw.99", 140),
+    (b"sub", 141),
+    (b"tcp-rep-recv", 142),
+    (b"tcp-rep-send", 143),
+    (b"tcp-req-recv", 144),
+    (b"tcp-req-send", 145),
+    (b"zone-cfg", 146),
+    (b"zone-ctl", 147),
+];
+
+/// Slot for capability name `name`: table lookup first, then a deterministic
+/// fallback into the dynamic range (so arbitrary session names still agree
+/// between granter and receiver).
+pub fn named_slot(name: &[u8]) -> usize {
+    let mut i = 0usize;
+    while i < NAMED_TABLE.len() {
+        let (n, s) = NAMED_TABLE[i];
+        if n.len() == name.len() && n == name {
+            return NAMED_BASE + s as usize;
+        }
+        i += 1;
+    }
+    NAMED_DYNAMIC_BASE + (name_hash(name) as usize % NAMED_DYNAMIC_LEN)
+}
+
+/// Kernel CAP_KIND tag for a named-cap kind tag used by services:
+/// 0=Endpoint, 1=SharedPage, 3=SharedRegion, 4=Notification, 5=Device.
+fn named_kind_matches(kind_tag: u64, slot: usize) -> bool {
+    let k = unsafe { sys::invoke1(sys::inv(slot as u64, sys::m::CAP_KIND), slot as u64) };
+    match kind_tag {
+        0 => k == 1,   // Endpoint
+        1 => k == 11,  // SharedPage
+        3 => k == 15,  // SharedRegion
+        4 => k == 2,   // Notification
+        5 => k == 10,  // Device
+        _ => k != 0,
+    }
+}
+
+/// Grant `src_slot` to `target` into the fixed slot agreed for `name`.
+/// The receiver resolves it with `endpoint_named(name)` / `cap_slot_named(...)`.
+#[cfg(not(target_os = "linux"))]
+pub fn cap_copy_named(src_slot: usize, target: usize, rights: u8, name: &[u8]) -> Option<usize> {
+    let dest = named_slot(name);
+    if let Some(s) = cap_mint_at(src_slot, target, dest, rights, 0) { return Some(s); }
+    // Idempotent re-grant: the fixed slot already holds the same object.
+    if let (Some(a), Some(b)) = (cap_objid(dest), cap_objid(src_slot)) {
+        if a == b && cap_slot_named(dest_kind_of(src_slot), name).is_some() { return Some(dest); }
+    }
+    None
+}
+
+/// Grant `src_slot` to `target` into the fixed slot for `name` with an explicit
+/// BADGE (seL4 mint badge) so the receiver's messages carry it (e.g. the zone
+/// manager labels a zone's fs-open cap with the zone id).
+#[cfg(not(target_os = "linux"))]
+pub fn cap_copy_named_badged(src_slot: usize, target: usize, rights: u8, name: &[u8], badge: u64) -> Option<usize> {
+    let dest = named_slot(name);
+    if let Some(s) = cap_mint_at(src_slot, target, dest, rights, badge) { return Some(s); }
+    let _ = badge;
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn dest_kind_of(slot: usize) -> u64 {
+    match unsafe { sys::invoke1(sys::inv(slot as u64, sys::m::CAP_KIND), slot as u64) } {
+        1 => 0, 11 => 1, 15 => 3, 2 => 4, 10 => 5, _ => u64::MAX,
+    }
+}
+
+#[cfg(target_os = "linux")]
 pub fn cap_copy_named(src_slot: usize, target: usize, rights: u8, name: &[u8]) -> Option<usize> {
     let h = name_hash(name);
-    let r = unsafe { sys::invoke2(sys::inv(src_slot as u64, sys::m::CAP_COPY_NAMED), target as u64, (rights as u64) | (h << 32)) };
+    let r = unsafe { sys::invoke2(sys::inv(src_slot as u64, 0x1002 /*base-linux emulation*/), target as u64, (rights as u64) | (h << 32)) };
     if r == u64::MAX { None } else { Some(r as usize) }
 }
 
-/// Grant `src_slot` to `target` tagged with `name` AND an explicit BADGE (seL4
-/// `mint` badge). The receiver's messages on that cap carry `badge` to the peer
-/// (e.g. the zone manager badges a zone's fs-open cap with the zone name so the
-/// fs server binds the session to that zone's root directory).
+#[cfg(target_os = "linux")]
 pub fn cap_copy_named_badged(src_slot: usize, target: usize, rights: u8, name: &[u8], badge: u64) -> Option<usize> {
     let h = name_hash(name);
-    let r = unsafe { sys::invoke3(sys::inv(src_slot as u64, sys::m::CAP_COPY_NAMED), target as u64, (rights as u64) | (h << 32), badge) };
+    let r = unsafe { sys::invoke3(sys::inv(src_slot as u64, 0x1002), target as u64, (rights as u64) | (h << 32), badge) };
     if r == u64::MAX { None } else { Some(r as usize) }
 }
 
-/// FNV-1a 32-bit of a name: the stable tag used to name capabilities. Same name ->
-/// same tag on every build/consumer, so grants are matched by NAME not position.
+/// FNV-1a 32-bit hash used as the zone/session LABEL (badge) by the zone
+/// manager and fs servers (`name_hash("/z/<zone>")`). Pure ring-3 computation;
+/// unrelated to capability lookup.
 pub const fn name_hash(name: &[u8]) -> u64 {
     let mut h: u64 = 0x811c9dc5;
     let mut i = 0usize;
@@ -1452,24 +1683,34 @@ pub const fn name_hash(name: &[u8]) -> u64 {
     h
 }
 
-/// Resolve an Endpoint capability BY NAME: the capability this task was granted and
-/// tagged with `name` (e.g. `endpoint_named(b"echo")` or `b"fs-open"`). Returns the
-/// endpoint id, or None. This is the order-independent replacement for ordinal
-/// lookup: init tags each grant with the session/interface name, the service asks by
-/// name. Enables arbitrary grant reordering without breaking anyone.
+/// Resolve an Endpoint capability at the fixed slot agreed for `name`; returns
+/// the endpoint object id, or None if no matching cap is present.
+#[cfg(not(target_os = "linux"))]
+pub fn endpoint_named(name: &[u8]) -> Option<u64> {
+    let slot = cap_slot_named(0, name)?;
+    cap_objid(slot)
+}
+
+/// The capability SLOT (not objid) for `name`, if the fixed slot holds a cap of
+/// the requested kind. `kind_tag`: 0=Endpoint, 1=SharedPage, 3=Region, 4=Notif, 5=Device.
+#[cfg(not(target_os = "linux"))]
+pub fn cap_slot_named(kind_tag: u64, name: &[u8]) -> Option<usize> {
+    let slot = named_slot(name);
+    if named_kind_matches(kind_tag, slot) { Some(slot) } else { None }
+}
+
+#[cfg(target_os = "linux")]
 pub fn endpoint_named(name: &[u8]) -> Option<u64> {
     let h = name_hash(name);
-    let r = unsafe { sys::invoke2(sys::inv_root(sys::m::CAP_FIND_NAME), 0 /*Endpoint*/, h) };
+    let r = unsafe { sys::invoke2(sys::inv_root(0x1006 /*base-linux emulation*/), 0, h) };
     if r == u64::MAX { return None; }
     cap_objid(r as usize)
 }
 
-/// The capability SLOT (not objid) granted under `name` — for when a service must
-/// RE-GRANT that capability to a child (e.g. an fs test forwarding the fs OPEN
-/// endpoint to workers). `kind_tag`: 0=Endpoint, 1=SharedPage, 3=Region, 4=Notif, 5=Device.
+#[cfg(target_os = "linux")]
 pub fn cap_slot_named(kind_tag: u64, name: &[u8]) -> Option<usize> {
     let h = name_hash(name);
-    let r = unsafe { sys::invoke2(sys::inv_root(sys::m::CAP_FIND_NAME), kind_tag, h) };
+    let r = unsafe { sys::invoke2(sys::inv_root(0x1006), kind_tag, h) };
     if r == u64::MAX { None } else { Some(r as usize) }
 }
 

@@ -928,7 +928,7 @@ unsafe fn invoke(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
     if raw_slot == 0xffff_ffff {
         return match method {
             M::CAP_FIND => op(L::CAP_FIND, a1, a2, a3, 0, 0),
-            M::CAP_FIND_NAME => op(L::CAP_FIND_NAME, a1, a2, 0, 0, 0),
+            0x1006 => op(L::CAP_FIND_NAME, a1, a2, 0, 0, 0),
             M::CAP_LAST => op(L::CAP_LAST, 0, 0, 0, 0, 0),
             M::CAP_COUNT => op(L::CAP_COUNT, 0, 0, 0, 0, 0),
             // base-linux-only object-creation emulation (kernel ABI has no OBJ_CREATE)
@@ -982,7 +982,7 @@ unsafe fn invoke(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
     // Generic capability methods are accepted on any slot.
     match method {
         M::CAP_COPY => return op(L::CAP_COPY, slot, a1, a2, a3, 0),
-        M::CAP_COPY_NAMED => return op(L::CAP_COPY_NAMED, slot, a1, a2, a3, 0),
+        0x1002 => return op(L::CAP_COPY_NAMED, slot, a1, a2, a3, 0),
         M::CAP_DERIVE => return u64::MAX,
         M::CAP_REVOKE => return u64::MAX,
         M::CAP_OBJID => return op(L::CAP_OBJID, slot, a1, a2, a3, 0),
