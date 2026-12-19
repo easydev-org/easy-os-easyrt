@@ -16,9 +16,9 @@ const SERVED: u64 = 0xA0_0041;
 
 fn main() -> ! {
     e::log(UP);
-    // The launcher granted us an endpoint at slot 0 -> fd ENDPOINT_FD_BASE + 0.
-    // adopt() has already put it in our table. Resolve its fd.
-    let fd = match e::linux::endpoint_fd(0) { Some(f) => f, None => { e::log(0xA0_00FE); e::exit(1) } };
+    // The launcher granted us one Endpoint capability. adopt() rebuilt the table;
+    // resolve the endpoint object id through the cap table (CAP_FIND).
+    let fd = match e::find_endpoint() { Some(f) => f, None => { e::log(0xA0_00FE); e::exit(1) } };
     // Serve TWO requests then exit (so the test terminates deterministically).
     let mut served = 0u64;
     while served < 2 {

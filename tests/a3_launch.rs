@@ -21,8 +21,9 @@ const OP_ADD: u32 = 7;
 fn main() -> ! {
     e::console_write(b"[baselinux] A3: spawn a separate easyos ELF as a Linux process\n");
 
-    // Parent creates an endpoint pair at slot 0 (so the child, after adopt(),
-    // finds the server end at ENDPOINT_FD_BASE+0 == its slot 0).
+    // Parent creates an endpoint pair; spawn_image() hands the child the same
+    // slots (adopt() rebuilds its table). The child resolves its endpoint via
+    // find_endpoint() (CAP_FIND), not a hard-coded slot.
     let ep = match e::create_endpoint(0x0f) { Some(s) => s, None => { e::log(FAIL | (1 << 16)); e::exit(1) } };
     // The child should serve on ONE end; we keep the other as client.
     // endpoint_fd = kept end (child server), endpoint_peer_fd = other (our client).

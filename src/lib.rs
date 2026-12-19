@@ -409,7 +409,6 @@ pub fn last_cap_slot() -> i64 {
 /// with CAP_MUTATE). The backing untyped regions are kept alive in a small
 /// bump-allocated arena; destroying an object returns its page to the untyped
 /// bitmap so a wrapped cursor can retype it again.
-#[cfg(not(target_os = "linux"))]
 fn make_object(kind: u64, rights: u8) -> Option<usize> {
     // Large enough for real linuxserver workloads (jq creates 5129 live Frames):
     // 1024 arenas x 64 pages = 65536 object slots. Arenas are allocated large
@@ -467,33 +466,26 @@ fn make_object(kind: u64, rights: u8) -> Option<usize> {
     None
 }
 
-/// base-linux emulation: delegate to the host dispatcher's object creation.
-#[cfg(target_os = "linux")]
-fn make_object(kind: u64, rights: u8) -> Option<usize> {
-    let s = unsafe { sys::invoke2(sys::inv_root(40 /* OBJ_CREATE emulation */), kind, rights as u64) };
-    if s == u64::MAX { None } else { Some(s as usize) }
-}
-
 #[cfg(not(target_os = "linux"))]
 const KIND_ENDPOINT: u64 = sys::m::RT_ENDPOINT;
 #[cfg(target_os = "linux")]
-const KIND_ENDPOINT: u64 = 0;
+const KIND_ENDPOINT: u64 = sys::m::RT_ENDPOINT;
 #[cfg(not(target_os = "linux"))]
 const KIND_SHARED_PAGE: u64 = sys::m::RT_SHARED_PAGE;
 #[cfg(target_os = "linux")]
-const KIND_SHARED_PAGE: u64 = 1;
+const KIND_SHARED_PAGE: u64 = sys::m::RT_SHARED_PAGE;
 #[cfg(not(target_os = "linux"))]
 const KIND_NOTIFICATION: u64 = sys::m::RT_NOTIFICATION;
 #[cfg(target_os = "linux")]
-const KIND_NOTIFICATION: u64 = 5;
+const KIND_NOTIFICATION: u64 = sys::m::RT_NOTIFICATION;
 #[cfg(not(target_os = "linux"))]
 const KIND_FRAME: u64 = sys::m::RT_FRAME;
 #[cfg(target_os = "linux")]
-const KIND_FRAME: u64 = 6;
+const KIND_FRAME: u64 = sys::m::RT_FRAME;
 #[cfg(not(target_os = "linux"))]
 const KIND_VSPACE: u64 = sys::m::RT_VSPACE;
 #[cfg(target_os = "linux")]
-const KIND_VSPACE: u64 = 7;
+const KIND_VSPACE: u64 = sys::m::RT_VSPACE;
 
 /// Create an Endpoint object; returns its capability slot, or None.
 pub fn create_endpoint(rights: u8) -> Option<usize> {
@@ -1627,7 +1619,6 @@ fn named_kind_matches(kind_tag: u64, slot: usize) -> bool {
 
 /// Grant `src_slot` to `target` into the fixed slot agreed for `name`.
 /// The receiver resolves it with `endpoint_named(name)` / `cap_slot_named(...)`.
-#[cfg(not(target_os = "linux"))]
 pub fn cap_copy_named(src_slot: usize, target: usize, rights: u8, name: &[u8]) -> Option<usize> {
     let dest = named_slot(name);
     if let Some(s) = cap_mint_at(src_slot, target, dest, rights, 0) { return Some(s); }
@@ -1641,7 +1632,6 @@ pub fn cap_copy_named(src_slot: usize, target: usize, rights: u8, name: &[u8]) -
 /// Grant `src_slot` to `target` into the fixed slot for `name` with an explicit
 /// BADGE (seL4 mint badge) so the receiver's messages carry it (e.g. the zone
 /// manager labels a zone's fs-open cap with the zone id).
-#[cfg(not(target_os = "linux"))]
 pub fn cap_copy_named_badged(src_slot: usize, target: usize, rights: u8, name: &[u8], badge: u64) -> Option<usize> {
     let dest = named_slot(name);
     if let Some(s) = cap_mint_at(src_slot, target, dest, rights, badge) { return Some(s); }
@@ -1649,25 +1639,10 @@ pub fn cap_copy_named_badged(src_slot: usize, target: usize, rights: u8, name: &
     None
 }
 
-#[cfg(not(target_os = "linux"))]
 fn dest_kind_of(slot: usize) -> u64 {
     match unsafe { sys::invoke1(sys::inv(slot as u64, sys::m::CAP_KIND), slot as u64) } {
         1 => 0, 11 => 1, 15 => 3, 2 => 4, 10 => 5, _ => u64::MAX,
     }
-}
-
-#[cfg(target_os = "linux")]
-pub fn cap_copy_named(src_slot: usize, target: usize, rights: u8, name: &[u8]) -> Option<usize> {
-    let h = name_hash(name);
-    let r = unsafe { sys::invoke2(sys::inv(src_slot as u64, 0x1002 /*base-linux emulation*/), target as u64, (rights as u64) | (h << 32)) };
-    if r == u64::MAX { None } else { Some(r as usize) }
-}
-
-#[cfg(target_os = "linux")]
-pub fn cap_copy_named_badged(src_slot: usize, target: usize, rights: u8, name: &[u8], badge: u64) -> Option<usize> {
-    let h = name_hash(name);
-    let r = unsafe { sys::invoke3(sys::inv(src_slot as u64, 0x1002), target as u64, (rights as u64) | (h << 32), badge) };
-    if r == u64::MAX { None } else { Some(r as usize) }
 }
 
 /// FNV-1a 32-bit hash used as the zone/session LABEL (badge) by the zone
@@ -1685,7 +1660,6 @@ pub const fn name_hash(name: &[u8]) -> u64 {
 
 /// Resolve an Endpoint capability at the fixed slot agreed for `name`; returns
 /// the endpoint object id, or None if no matching cap is present.
-#[cfg(not(target_os = "linux"))]
 pub fn endpoint_named(name: &[u8]) -> Option<u64> {
     let slot = cap_slot_named(0, name)?;
     cap_objid(slot)
@@ -1693,25 +1667,9 @@ pub fn endpoint_named(name: &[u8]) -> Option<u64> {
 
 /// The capability SLOT (not objid) for `name`, if the fixed slot holds a cap of
 /// the requested kind. `kind_tag`: 0=Endpoint, 1=SharedPage, 3=Region, 4=Notif, 5=Device.
-#[cfg(not(target_os = "linux"))]
 pub fn cap_slot_named(kind_tag: u64, name: &[u8]) -> Option<usize> {
     let slot = named_slot(name);
     if named_kind_matches(kind_tag, slot) { Some(slot) } else { None }
-}
-
-#[cfg(target_os = "linux")]
-pub fn endpoint_named(name: &[u8]) -> Option<u64> {
-    let h = name_hash(name);
-    let r = unsafe { sys::invoke2(sys::inv_root(0x1006 /*base-linux emulation*/), 0, h) };
-    if r == u64::MAX { return None; }
-    cap_objid(r as usize)
-}
-
-#[cfg(target_os = "linux")]
-pub fn cap_slot_named(kind_tag: u64, name: &[u8]) -> Option<usize> {
-    let h = name_hash(name);
-    let r = unsafe { sys::invoke2(sys::inv_root(0x1006), kind_tag, h) };
-    if r == u64::MAX { None } else { Some(r as usize) }
 }
 
 // ---- Session / RPC abstraction (Genode-style) ----------------------------
